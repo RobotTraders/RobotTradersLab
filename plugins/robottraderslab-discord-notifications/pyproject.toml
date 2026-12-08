@@ -1,6 +1,6 @@
 [project]
 name = "robottraderslab-discord-notifications"
-version = "0.3.1"
+version = "0.4.0"
 description = "Discord notifications plugin for the RobotTradersLab engine"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
@@ -8,7 +8,7 @@ license = "Apache-2.0"
 authors = [{ name = "Robot Traders OÜ", email = "robot.traders@protonmail.com" }]
 classifiers = ["Development Status :: 4 - Beta"]
 dependencies = [
-  "robottraderslab>=0.3.1",
+  "robottraderslab>=0.13.0",
   "httpx>=0.28.1",
   "lazy-loader>=0.5",
 ]
