@@ -7,7 +7,10 @@ from unittest.mock import Mock
 import pytest
 
 from robottraderslab_core import Symbol
-from robottraderslab_core.exceptions import ExchangeRecoverableError
+from robottraderslab_core.exceptions import (
+    ExchangeRecoverableError,
+    ExchangeTransientError,
+)
 from robottraderslab_core.exchanges import (
     FuturesExchangeProtocol,
     Instrument,
@@ -71,6 +74,36 @@ def make_venue() -> Callable[..., Mock]:
 @pytest.fixture
 def venue(make_venue: Callable[..., Mock]) -> Mock:
     return _holding(make_venue(quantity_step=0.001))
+
+
+async def test_an_order_whose_answer_never_came_is_remembered(venue):
+    venue.place_market_order.side_effect = ExchangeTransientError("timed out")
+    close = ClosePositionAction(exchange=venue, symbol=BTC_USDT)
+
+    with pytest.raises(ExchangeTransientError):
+        await close.execute()
+
+    assert close.unanswered_order == (OrderSide.SELL, 2.0)
+
+
+async def test_a_position_read_that_timed_out_sent_no_order(venue):
+    venue.get_open_positions.side_effect = ExchangeTransientError("timed out")
+    close = ClosePositionAction(exchange=venue, symbol=BTC_USDT)
+
+    with pytest.raises(ExchangeTransientError):
+        await close.execute()
+
+    assert close.unanswered_order is None
+
+
+async def test_an_order_the_venue_refused_was_answered(venue):
+    venue.place_market_order.side_effect = ExchangeRecoverableError("refused")
+    close = ClosePositionAction(exchange=venue, symbol=BTC_USDT)
+
+    with pytest.raises(ExchangeRecoverableError):
+        await close.execute()
+
+    assert close.unanswered_order is None
 
 
 async def test_closes_at_market_what_the_venue_holds_when_it_runs(venue):

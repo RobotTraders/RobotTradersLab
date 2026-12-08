@@ -137,72 +137,22 @@ class TestReplacingTheActions:
         assert bookkeeper.declared_waits() == {}
 
 
-class TestFollowersOfAnAction:
-    def test_a_follower_of_an_action_booked_to_wait_on_nothing_waits_on_that_action(
-        self, bookkeeper
-    ):
-        leader = MockExchangeAction()
-        follower = MockExchangeAction()
-        bookkeeper.add(leader, after=[])
+class TestReplacingTheActionsAndTheirWaits:
+    def test_the_actions_held_become_the_ones_given_in_their_sequence(self, bookkeeper):
+        first, second, third = (MockExchangeAction() for _ in range(3))
+        for booked in (first, second, third):
+            bookkeeper.add(booked)
 
-        bookkeeper._replace_with_followers([leader, follower], {follower.id: leader.id})
+        bookkeeper._replace_with_waits([third, first], {})
 
-        assert bookkeeper.declared_waits() == {
-            leader.id: (),
-            follower.id: (leader.id,),
-        }
+        assert bookkeeper.list_actions() == [third, first]
 
-    def test_a_follower_takes_the_waits_its_leader_was_booked_with(self, bookkeeper):
-        before, leader, follower = (MockExchangeAction() for _ in range(3))
-        bookkeeper.add(before)
-        bookkeeper.add(leader, after=before)
-
-        bookkeeper._replace_with_followers(
-            [before, leader, follower], {follower.id: leader.id}
-        )
-
-        assert bookkeeper.declared_waits()[follower.id] == (before.id, leader.id)
-
-    def test_a_follower_waits_for_the_followers_of_what_its_leader_waits_on(
-        self, bookkeeper
-    ):
-        first, first_follower, second, second_follower = (
-            MockExchangeAction() for _ in range(4)
-        )
+    def test_the_waits_given_replace_every_wait_declared(self, bookkeeper):
+        first, second, third = (MockExchangeAction() for _ in range(3))
         bookkeeper.add(first)
         bookkeeper.add(second, after=first)
+        bookkeeper.add(third, after=())
 
-        bookkeeper._replace_with_followers(
-            [first, first_follower, second, second_follower],
-            {first_follower.id: first.id, second_follower.id: second.id},
-        )
+        bookkeeper._replace_with_waits([first, second, third], {third.id: (second.id,)})
 
-        assert bookkeeper.declared_waits()[second_follower.id] == (
-            first.id,
-            first_follower.id,
-            second.id,
-        )
-
-    def test_a_follower_of_an_action_booked_with_no_waits_declares_none(
-        self, bookkeeper
-    ):
-        leader, follower = MockExchangeAction(), MockExchangeAction()
-        bookkeeper.add(leader)
-
-        bookkeeper._replace_with_followers([leader, follower], {follower.id: leader.id})
-
-        assert bookkeeper.declared_waits() == {}
-
-    def test_several_followers_of_one_leader_are_all_waited_for(self, bookkeeper):
-        leader, first, second, waiting = (MockExchangeAction() for _ in range(4))
-        bookkeeper.add(leader)
-        bookkeeper.add(waiting, after=leader)
-
-        bookkeeper._replace_with_followers(
-            [leader, first, second, waiting],
-            {first.id: leader.id, second.id: leader.id},
-        )
-
-        assert bookkeeper.declared_waits() == {
-            waiting.id: (leader.id, first.id, second.id)
-        }
+        assert bookkeeper.declared_waits() == {third.id: (second.id,)}

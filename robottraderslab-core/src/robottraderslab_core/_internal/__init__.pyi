@@ -6,7 +6,12 @@ from .account_requirements import (
 )
 from .account_snapshot import AccountSnapshot, AccountSnapshots
 from .account_state import AccountState, AccountStateRequest
-from .actions import BookKeeper, execute_setting, execute_trading_actions
+from .actions import (
+    BookKeeper,
+    execute_setting,
+    execute_trading_actions,
+    report_action_refusal,
+)
 from .actions.members import (
     BRACKET_SUFFIXES,
     ENGINE_TAGS,
@@ -40,6 +45,7 @@ from .candle_grid import (
     candles_back,
     last_per_month,
 )
+from .closing_quantity import closing_quantity
 from .currency import Currency
 from .exceptions import (
     BotCriticalError,
@@ -119,7 +125,7 @@ from .position_tracker import (
     signed_position,
 )
 from .price import validate_price
-from .quantity import StepCount, to_quantity, to_step_count
+from .quantity import StepCount, exact_share, to_quantity, to_step_count
 from .quote import Quote
 from .rate_limiting import release_lock, try_lock
 from .refusals import report_refusal
@@ -185,6 +191,7 @@ __all__ = [
     "drain_tasks",
     "engine_tag_refusal",
     "ENGINE_TAGS",
+    "exact_share",
     "FLATTEN_TAG",
     "ExchangeConnectionError",
     "ExchangeCriticalError",
@@ -210,6 +217,7 @@ __all__ = [
     "bot_leading_bytes",
     "bot_segment",
     "carries_this_bot",
+    "closing_quantity",
     "name_process",
     "newest_settled_candle_start",
     "NO_VENUE_PARAMS",
@@ -246,6 +254,7 @@ __all__ = [
     "Quote",
     "RateLimitExceededError",
     "read_instruments",
+    "report_action_refusal",
     "report_refusal",
     "RESTING_ENTRY_KINDS",
     "retry_on_transient",

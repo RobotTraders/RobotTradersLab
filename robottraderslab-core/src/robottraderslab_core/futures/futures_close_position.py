@@ -1,12 +1,11 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from robottraderslab_core._internal import (
     NO_VENUE_PARAMS,
     ActionResult,
     BaseExchangeAction,
-    Instrument,
     OnFillRead,
     OrderOutcome,
     OrderPlacement,
@@ -17,7 +16,9 @@ from robottraderslab_core._internal import (
     Symbol,
     TimeInForce,
     VenueParams,
+    closing_quantity,
 )
+from robottraderslab_core.exceptions import ExchangeTransientError
 
 from .futures_exchange_protocol import FuturesExchangeProtocol
 from .futures_position_close import held_position
@@ -53,15 +54,22 @@ class ClosePositionAction(BaseExchangeAction):
     extra_fields: dict[str, Any] | None = None
     params: VenueParams = NO_VENUE_PARAMS
     on_filled: OnFillRead | None = None
+    _unanswered_order: tuple[OrderSide, float] | None = field(default=None, init=False)
+
+    @property
+    def unanswered_order(self) -> tuple[OrderSide, float] | None:
+        """The side and quantity of an order an attempt placed whose answer never came, so that it may have landed; none when every order placed was answered."""
+        return self._unanswered_order
 
     async def execute(self) -> ActionResult:
+        """Read the position the venue holds and place the order closing it or its share; the result holds no order when the venue holds no position."""
         position = await held_position(self.exchange, self.symbol)
         if position is None:
             logger.info("No position on `%s` to close", self.symbol)
             return ActionResult()
         side = position.side.closing_side
         quantity = await self._closing_quantity(position)
-        placed_order = await self._place(side, quantity)
+        placed_order = await self._send(side, quantity)
         return ActionResult(
             orders=(
                 OrderOutcome(
@@ -87,38 +95,22 @@ class ClosePositionAction(BaseExchangeAction):
         if self.closing_ratio == _WHOLE_POSITION:
             return position.quantity
         instrument = await self.exchange.get_instrument(self.symbol)
-        share = instrument.order_quantity(
+        quantity = closing_quantity(
+            instrument,
             self.symbol,
-            position.quantity * self.closing_ratio,
-            price=None,
-            reduce_only=True,
-        )
-        if self._leaves_a_tradable_remainder(instrument, position, share):
-            return share
-        return position.quantity
-
-    def _leaves_a_tradable_remainder(
-        self, instrument: Instrument, position: PositionSnapshot, share: float
-    ) -> bool:
-        minimum = instrument.minimum_order_value
-        if minimum is None:
-            return True
-        price = (
-            position.average_entry_price
+            position.quantity,
+            self.closing_ratio,
+            price=position.average_entry_price
             if self.limit_price is None
-            else self.limit_price
+            else self.limit_price,
         )
-        remainder_value = (position.quantity - share) * price
-        if remainder_value >= minimum:
-            return True
-        logger.info(
-            "%s: closing the whole position, since the remainder would be worth "
-            "%g, under the minimum order value of %g",
-            self.symbol,
-            remainder_value,
-            minimum,
-        )
-        return False
+        if quantity == position.quantity:
+            logger.info(
+                "%s: closing the whole position, since the remainder would be worth "
+                "less than the venue's minimum order value",
+                self.symbol,
+            )
+        return quantity
 
     async def _place(self, side: OrderSide, quantity: float) -> PlacedOrder:
         if self.limit_price is None:
@@ -144,6 +136,13 @@ class ClosePositionAction(BaseExchangeAction):
             extra_fields=self.extra_fields,
             params=self.params,
         )
+
+    async def _send(self, side: OrderSide, quantity: float) -> PlacedOrder:
+        try:
+            return await self._place(side, quantity)
+        except ExchangeTransientError:
+            self._unanswered_order = (side, quantity)
+            raise
 
 
 def validate_closing_ratio(closing_ratio: float) -> None:

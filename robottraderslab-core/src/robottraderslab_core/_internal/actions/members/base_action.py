@@ -45,6 +45,24 @@ class BaseExchangeAction:
             return f"{_order_id_prefix}{self.id}"
         return f"{_order_id_prefix}{self.id}{SEPARATOR}{self.tag}"
 
+    @property
+    def closes_exposure(self) -> bool:
+        """Whether the action is booked as an exit, or is a reduce-only order.
+
+        A refusal of such an action is reported as the refusal of an exit. A batch
+        or a modification answers its own `is_exit`, whatever the orders it carries.
+        """
+        return self.is_exit
+
+    @property
+    def is_entry(self) -> bool:
+        """Whether the action only opens or grows exposure.
+
+        Skipping such an action leaves no position without its exit or its
+        protection.
+        """
+        return False
+
     async def execute(self) -> ActionResult:
         """Carry the action out on the venue.
 

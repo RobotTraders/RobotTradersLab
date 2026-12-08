@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -58,6 +59,7 @@ def create_execution() -> Callable[..., Execution]:
         quantity: float,
         minute: int,
         symbol: Symbol = BTCUSDT,
+        sequence: int | None = None,
     ) -> Execution:
         return Execution(
             execution_id=execution_id,
@@ -67,6 +69,7 @@ def create_execution() -> Callable[..., Execution]:
             price=100.0,
             quantity=quantity,
             timestamp=datetime(2026, 5, 1, 12, minute, tzinfo=UTC),
+            sequence=sequence,
         )
 
     return _create_execution
@@ -189,6 +192,24 @@ def test_two_entries_sharing_an_instant_open_on_the_earlier_one(create_execution
     }
 
 
+def test_executions_sharing_an_instant_are_walked_in_the_venues_numbering(
+    create_execution,
+):
+    stream = [
+        create_execution("entry", OrderSide.BUY, 1.0, 0, sequence=1),
+        create_execution("reopened", OrderSide.BUY, 1.0, 1, sequence=3),
+        create_execution("sold", OrderSide.SELL, 1.0, 1, sequence=2),
+    ]
+
+    attributed = attribute_fill_effects(stream, _positions(_long(1.0)))
+
+    assert {execution.execution_id: execution.effect for execution in attributed} == {
+        "entry": "open",
+        "sold": "close",
+        "reopened": "open",
+    }
+
+
 def test_each_symbol_anchored_on_its_own_position(create_execution):
     stream = [
         create_execution("btc", OrderSide.BUY, 1.0, 0),
@@ -300,6 +321,17 @@ def test_executions_arriving_newest_first_are_read_oldest_first(booked_fill):
     executions = [
         _booked_execution("order-1", 2, effect="increase", realised_profit=0.0),
         _booked_execution("order-1", 1, effect="open", realised_profit=0.0),
+    ]
+
+    assert settle_booked_fill(booked_fill, executions).effect == "open"
+
+
+def test_executions_sharing_an_instant_are_read_in_the_venues_numbering(booked_fill):
+    opened = _booked_execution("order-1", 1, effect="open", realised_profit=0.0)
+    increased = _booked_execution("order-1", 1, effect="increase", realised_profit=0.0)
+    executions = [
+        replace(increased, execution_id="order-1-a", sequence=2),
+        replace(opened, execution_id="order-1-b", sequence=1),
     ]
 
     assert settle_booked_fill(booked_fill, executions).effect == "open"

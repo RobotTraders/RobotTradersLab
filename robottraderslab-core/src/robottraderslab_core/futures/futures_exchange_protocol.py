@@ -308,15 +308,35 @@ class FuturesExchangeProtocol(Protocol):
     ) -> list[PlacedOrder | None]:
         """Place several orders together, as few requests as the venue allows.
 
-        A venue rejecting one order does not stop the others: the rejected
-        order is logged and reported as None. A transient failure raises so
-        the caller retries the whole batch, which the unchanged client order
-        ids keep from placing duplicates. A venue without a batch endpoint
-        inherits one placement per request from FuturesExchangeBase.
+        Whatever order the requests come in, the reduce-only market orders of
+        a symbol, those with no limit and no trigger price, reach the venue
+        ahead of the call's other orders on that symbol, so an exit reduces
+        the position before an order of the same call grows it or opens its
+        opposite side. The connector sends them first and the other orders
+        once the venue has answered them, or lists them first in a single
+        request the venue applies in list order. A venue rejecting one order
+        does not stop the others. The rejected order is logged and reported
+        as None. A transient failure raises so the caller retries the whole
+        batch, which the unchanged client order ids keep from placing
+        duplicates.
+
+        Args:
+            requests: The orders to place, in any order.
 
         Returns:
             The placed order for each request, in request order, with None
             where the venue rejected that request.
+
+        Raises:
+            ExchangeTransientError: If a send fails in a way the caller
+                retries. A reduce-only market order sent in a request of its
+                own that fails this way leaves the symbol's other orders
+                unsent, and one listed in a request with them fails with
+                that request.
+            ExchangeCriticalError: If the venue is unusable, the symbol's
+                other orders left unsent in the same way.
+            BotCriticalError: If a request carries what the connector refuses
+                to send, such as a venue field it sets itself.
         """
         ...
 
@@ -387,6 +407,7 @@ class FuturesExchangeProtocol(Protocol):
         distance: float,
         activation_price: float | None = None,
         quantity: float | None = None,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
         """Place a trailing stop on an open position: an order the venue trails
         behind the price.
@@ -398,6 +419,9 @@ class FuturesExchangeProtocol(Protocol):
                 starts; without it the trail starts at once.
             quantity: Size the order closes, in the units of the position's
                 quantity; none means the whole position.
+            client_order_id: Id the trailing stop the venue places carries
+                where the venue keeps one on it; it stays the same when the
+                call is sent again.
 
         Returns:
             The trailing stop the venue now holds, under the id it
@@ -422,6 +446,7 @@ class FuturesExchangeProtocol(Protocol):
         distance: float,
         activation_price: float | None = None,
         quantity: float | None = None,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
         """Set the trailing stop of an open position by placing the new one first.
 
@@ -441,6 +466,9 @@ class FuturesExchangeProtocol(Protocol):
                 starts; without it the trail starts at once.
             quantity: Size the new order closes, in the units of the
                 position's quantity; none means the whole position.
+            client_order_id: Id the trailing stop the venue places carries
+                where the venue keeps one on it; it stays the same when the
+                call is sent again.
 
         Returns:
             The new trailing stop, under the id it reports among its open
@@ -461,7 +489,10 @@ class FuturesExchangeProtocol(Protocol):
         """
 
     async def update_position_trailing_stop_ratio(
-        self, symbol: Symbol, distance_ratio: float
+        self,
+        symbol: Symbol,
+        distance_ratio: float,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
         """Set the trailing stop of an open position to trail at a share of the price.
 
@@ -477,6 +508,9 @@ class FuturesExchangeProtocol(Protocol):
         Args:
             distance_ratio: The share of the price the new order stays behind
                 the best price reached.
+            client_order_id: Id the trailing stop the venue places carries
+                where the venue keeps one on it; it stays the same when the
+                call is sent again.
 
         Returns:
             The new trailing stop, under the id it reports among its open

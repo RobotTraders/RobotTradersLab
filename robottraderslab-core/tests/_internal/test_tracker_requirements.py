@@ -24,8 +24,6 @@ ALPHA = TrackingId("BTC/USDT:USDT@1d#alpha")
 BETA = TrackingId("BTC/USDT:USDT@1d#beta")
 ALPHA_TAG = profile_tag("1h", "a")
 BETA_TAG = profile_tag("1h", "b")
-CANDLE_OPEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
-CANDLE_CLOSE = datetime(2026, 1, 2, tzinfo=timezone.utc)
 
 
 class _Account:
@@ -81,7 +79,7 @@ def _snapshots(
 
 
 def _refresh(requirements: StrategyRequirements, snapshots: AccountSnapshots) -> None:
-    requirements.tracker.refresh_all(snapshots, CANDLE_OPEN, CANDLE_CLOSE)
+    requirements.tracker.refresh_all(snapshots)
 
 
 class TestDeclaringATracker:

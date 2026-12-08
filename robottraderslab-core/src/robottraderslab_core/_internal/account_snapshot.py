@@ -284,6 +284,9 @@ class AccountSnapshot:
         """
         self._declared(self._margin_settings, "margin_settings=True")[symbol] = settings
 
+    def _open_orders_if_read(self) -> list[OrderProtocol] | None:
+        return self._open_orders
+
     def _positions_if_read(self) -> dict[Symbol, PositionSnapshot] | None:
         return self._positions
 
@@ -363,6 +366,17 @@ class AccountSnapshots:
         if snapshot is None:
             return {}
         return snapshot._effects_by_execution_id()
+
+    def _open_orders_of(self, account: NamedAccount) -> list[OrderProtocol] | None:
+        """Return the orders read resting for the account, None when none were.
+
+        None answers an account that declared no state to snapshot and one that
+        declared no open orders, where `of(account).open_orders(symbol)` raises.
+        """
+        snapshot = self._snapshot_of(account)
+        if snapshot is None:
+            return None
+        return snapshot._open_orders_if_read()
 
     def _positions_of(
         self, account: NamedAccount

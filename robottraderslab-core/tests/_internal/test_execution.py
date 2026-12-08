@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -47,3 +48,43 @@ class TestUnstatedFigures:
         self, execution
     ):
         assert execution.client_order_id is None
+
+
+class TestVenueOrder:
+    def test_the_venues_numbering_orders_a_tie_whatever_the_ids(self, execution):
+        booked_first = replace(execution, execution_id="b", sequence=9)
+        booked_second = replace(execution, execution_id="a", sequence=10)
+
+        ordered = sorted([booked_second, booked_first], key=lambda e: e.venue_order)
+
+        assert ordered == [booked_first, booked_second]
+
+    def test_a_numbered_execution_comes_ahead_of_an_unnumbered_one_at_its_time(
+        self, execution
+    ):
+        numbered = replace(execution, execution_id="b", sequence=7)
+        unnumbered = replace(execution, execution_id="a")
+
+        ordered = sorted([unnumbered, numbered], key=lambda e: e.venue_order)
+
+        assert ordered == [numbered, unnumbered]
+
+    def test_unnumbered_executions_sharing_a_time_come_in_the_order_of_their_ids(
+        self, execution
+    ):
+        first_id = replace(execution, execution_id="a")
+        second_id = replace(execution, execution_id="b")
+
+        ordered = sorted([second_id, first_id], key=lambda e: e.venue_order)
+
+        assert ordered == [first_id, second_id]
+
+    def test_an_earlier_execution_comes_first_whatever_its_number(self, execution):
+        earlier = replace(
+            execution, timestamp=execution.timestamp - timedelta(seconds=1), sequence=2
+        )
+        later = replace(execution, sequence=1)
+
+        ordered = sorted([later, earlier], key=lambda e: e.venue_order)
+
+        assert ordered == [earlier, later]

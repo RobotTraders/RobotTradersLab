@@ -12,12 +12,13 @@ from ..order import (
     PlacedOrder,
     VenueFill,
 )
-from ..refusals import collecting_margin_refusals, report_refusal, subject_of
+from ..refusals import collecting_margin_refusals, subject_of
 from ..retry import (
     BASE_DELAY_SECONDS,
     MAX_ATTEMPTS,
     retry_on_transient,
 )
+from .action_refusal import report_action_refusal
 from .members import ActionID, ActionResult, BaseExchangeAction
 
 EXECUTOR_LOGGER_NAME = __name__
@@ -36,15 +37,16 @@ async def execute_trading_actions(
 ) -> list[Callable[[], Awaitable[None]]]:
     """Each action starts once the actions it must follow have finished, so
     actions that do not follow each other run at the same time. An action
-    that declared nothing follows every action booked before it, which is
-    one action at a time.
+    that declared nothing follows every action ahead of it in `actions`, which
+    is one action at a time.
 
     Args:
         on_order_placed: Callbacks to fire for each order the venue accepted.
         max_attempts: Total retry attempts for transient errors.
         base_delay: Base delay in seconds (doubled on each retry).
-        declared_waits: What each action waits for, as booked with `after`.
-            Actions missing from it wait for everything booked before them.
+        declared_waits: What each action waits for, as booked with `after`,
+            each id the id of an action ahead of it in `actions`. Actions
+            missing from it wait for everything ahead of them in `actions`.
         report_margin_refusals_together: Whether the entries the venue refuses
             for lack of margin are reported together in one WARNING at the end
             of the call; when False each is its own WARNING.
@@ -102,7 +104,8 @@ async def execute_setting(
         BotCriticalError: If the action names a symbol the venue cannot
             trade.
     """
-    return await _attempt(action, max_attempts, base_delay) is not None
+    answer = await _attempt(action, max_attempts, base_delay)
+    return isinstance(answer, ActionResult)
 
 
 async def _execute_in_order(
@@ -169,8 +172,8 @@ async def _execute_one(
     max_attempts: int,
     base_delay: float,
 ) -> list[Callable[[], Awaitable[None]]]:
-    result = await _attempt(action, max_attempts, base_delay)
-    if result is None:
+    answer = await _attempt(action, max_attempts, base_delay)
+    if not isinstance(answer, ActionResult):
         return []
     return [
         _create_post_execution_callback(
@@ -180,39 +183,35 @@ async def _execute_one(
             execution_callbacks,
             placement_callbacks,
         )
-        for outcome in result.orders
+        for outcome in answer.orders
     ]
 
 
 async def _attempt(
     action: BaseExchangeAction, max_attempts: int, base_delay: float
 ) -> ActionResult | None:
+    name = type(action).__name__
     try:
         return await retry_on_transient(
             action.execute, max_attempts=max_attempts, base_delay=base_delay
         )
     except ExchangeTransientError as e:
-        logger.error(
-            f"{type(action).__name__} ({_market_or_exit_profile(action)}) skipped after "
-            f"{max_attempts} attempts: {e}"
+        logger.log(
+            logging.WARNING if action.is_entry else logging.ERROR,
+            f"{name} ({_market_or_exit_profile(action)}) skipped after "
+            f"{max_attempts} attempts: {e}",
         )
     except ExchangeRecoverableError as e:
-        report_refusal(
-            action.symbol,
-            action.tag,
-            e,
-            is_exit=action.is_exit,
-            what=type(action).__name__,
-        )
+        report_action_refusal(action, e, name)
     except Exception as e:
         logger.error(
-            f"Internal error in {type(action).__name__} ({_market_or_exit_profile(action)}): {e}"
+            f"Internal error in {name} ({_market_or_exit_profile(action)}): {e}"
         )
     return None
 
 
 def _market_or_exit_profile(action: BaseExchangeAction) -> str:
-    if action.is_exit:
+    if action.closes_exposure:
         return subject_of(action.symbol, action.tag)
     return str(action.symbol)
 
@@ -254,7 +253,7 @@ def _create_post_execution_callback(
                     type(placement_callback).__qualname__,
                     e,
                 )
-        fill = await placed_order.get_fill()
+        fill = await placed_order.read_fill()
         order_fill = _as_order_fill(fill, placement) if fill is not None else None
         if order_fill is not None:
             logger.info("Order filled | %s", order_fill)

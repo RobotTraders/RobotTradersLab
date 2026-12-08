@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from .account_requirements import AccountRequirements
 from .exceptions import ExchangeRecoverableError
+from .quantity import exact_share
 from .symbol import Symbol
 from .trading_status import Closure
 
@@ -47,8 +48,9 @@ class Instrument:
         price: float | None,
         reduce_only: bool,
     ) -> float:
-        """The quantity is cut down to a whole number of steps and never up,
-        and comes back as the exact decimal those steps spell, so a venue
+        """Return the quantity cut down to a whole number of steps, never up.
+
+        It comes back as the exact decimal those steps spell, so a venue
         formatting it to its own precision drops none.
 
         A reduce-only order is held to the step alone, since it is the order
@@ -72,10 +74,7 @@ class Instrument:
             steps -= 1
             tradable = steps * numerator / denominator
         if steps <= 0:
-            raise ExchangeRecoverableError(
-                f"Order quantity {quantity} of {symbol} is under one quantity "
-                f"step of {self.quantity_step:g}"
-            )
+            raise self._under_one_step(symbol, quantity)
         if (
             not reduce_only
             and price is not None
@@ -88,6 +87,39 @@ class Instrument:
                 f"{self.minimum_order_value:g}"
             )
         return tradable
+
+    def share_quantity(
+        self, symbol: Symbol, quantity: float, closing_ratio: float
+    ) -> float:
+        """Return a share of a quantity cut down to a whole number of steps.
+
+        The ratio is read as the fraction it stands for, with denominators up
+        to a million, and the quantity as the decimal it prints, so a ratio
+        written `2/3` is two thirds and 0.7 of 0.1 is 0.07 and not the float
+        0.06999999999999999. It comes back as the exact decimal the steps
+        spell, as `order_quantity` returns it, and is held to the step alone.
+
+        Args:
+            symbol: The symbol the quantity is held on.
+            quantity: The quantity to take a share of.
+            closing_ratio: The share, as a fraction of the quantity.
+
+        Raises:
+            ExchangeRecoverableError: If the share is under one quantity step.
+        """
+        share = exact_share(quantity, closing_ratio)
+        steps = (share * self._step_denominator) // self._step_numerator
+        if steps <= 0:
+            raise self._under_one_step(symbol, float(share))
+        return steps * self._step_numerator / self._step_denominator
+
+    def _under_one_step(
+        self, symbol: Symbol, quantity: float
+    ) -> ExchangeRecoverableError:
+        return ExchangeRecoverableError(
+            f"Order quantity {quantity} of {symbol} is under one quantity "
+            f"step of {self.quantity_step:g}"
+        )
 
 
 async def read_instruments(requirements: AccountRequirements) -> None:

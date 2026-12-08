@@ -5,9 +5,11 @@ from datetime import datetime
 from .account_snapshot import AccountSnapshots, NamedAccount
 from .actions.members import ProfileTag
 from .exceptions import BotCriticalError
-from .exchange_position_tracker import ExchangePositionTracker
+from .exchange_position_tracker import ExchangePositionTracker, ReportedOutside
 from .position_tracker import PositionTracker, TrackingId
 from .symbol import Symbol
+
+_REPORTED_NOTHING = ReportedOutside()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -65,8 +67,10 @@ class TrackerRequirements:
                 reaches flat. A fill of a declared tag reaching or crossing flat
                 then clears every id of the symbol, and what a crossing fill
                 leaves in front of flat is held by the fill's own id. False
-                keeps each id to the fills of its own tag; an untagged fill
-                taking the net through flat clears every id either way.
+                keeps each id to the fills of its own tag and to its share of
+                the unlabelled stop-losses and take-profits closing its side;
+                an untagged fill taking the net through flat clears every id
+                either way.
 
         Raises:
             BotCriticalError: If a declared id has no tag, two ids on
@@ -86,20 +90,10 @@ class TrackerRequirements:
         )
         return tracker
 
-    def refresh_all(
-        self,
-        account_snapshots: AccountSnapshots,
-        reported_since: datetime,
-        reported_until: datetime,
-    ) -> bool:
+    def refresh_all(self, account_snapshots: AccountSnapshots) -> bool:
         """Runs once per candle, after the snapshot fetch and before any
         booking, so every declared record is settled by what the venue
         reports before a strategy acts on it.
-
-        Args:
-            reported_since: The open of the candle the cycle is acting on.
-            reported_until: Its close. Together they decide whether a
-                quantity no tracking id owns is news.
 
         Returns:
             Whether any tracker cannot account for a symbol's whole position
@@ -110,9 +104,7 @@ class TrackerRequirements:
         asking = False
         for requirement in self._requirements:
             asking |= requirement.tracker.refresh(
-                account_snapshots.of(requirement.account),
-                reported_since,
-                reported_until,
+                account_snapshots.of(requirement.account)
             )
         return asking
 
@@ -130,6 +122,47 @@ class TrackerRequirements:
 
     def _get_all(self) -> list[TrackerRequirement]:
         return list(self._requirements)
+
+    def _report_all(
+        self, forget_before: datetime
+    ) -> dict[str, Mapping[str, ReportedOutside]]:
+        """Report every tracker's quantities held outside the strategy.
+
+        Args:
+            forget_before: See `ExchangePositionTracker.report`.
+
+        Returns:
+            What is reported of each declared symbol, by account name, then
+            by the symbol's name.
+        """
+        reported: dict[str, Mapping[str, ReportedOutside]] = {}
+        for requirement in self._requirements:
+            name = requirement.account.name
+            of_tracker = requirement.tracker.report(forget_before)
+            of_account = reported.get(name)
+            reported[name] = (
+                of_tracker if of_account is None else {**of_account, **of_tracker}
+            )
+        return reported
+
+    def _restore_reports(
+        self, stored: Mapping[str, Mapping[str, ReportedOutside]] | None
+    ) -> None:
+        """Hand each tracker what the bot last reported on its account, from its file or kept in the process.
+
+        Args:
+            stored: What was reported, by account name, then by the symbol's
+                name; None when what was reported is lost, which counts every
+                declared symbol as reported at nothing outside the strategy.
+        """
+        for requirement in self._requirements:
+            of_account = (
+                {str(symbol): _REPORTED_NOTHING for symbol in requirement.ids_by_symbol}
+                if stored is None
+                else stored.get(requirement.account.name)
+            )
+            if of_account is not None:
+                requirement.tracker.restore_reported(of_account)
 
     def _unanchored(self) -> list[tuple[TrackerRequirement, frozenset[Symbol]]]:
         """Empty on a candle every tracked position is younger than,

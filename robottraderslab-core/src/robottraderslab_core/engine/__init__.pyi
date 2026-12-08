@@ -6,6 +6,7 @@ from robottraderslab_core._internal.account_requirements import (
 from robottraderslab_core._internal.actions import (
     execute_setting,
     execute_trading_actions,
+    report_action_refusal,
 )
 from robottraderslab_core._internal.actions.executor import EXECUTOR_LOGGER_NAME
 from robottraderslab_core._internal.actions.members import (
@@ -25,10 +26,14 @@ from robottraderslab_core._internal.actions.members import (
     require_within_budget,
 )
 from robottraderslab_core._internal.async_bridge import drain_tasks, run_async
+from robottraderslab_core._internal.closing_quantity import closing_quantity
 from robottraderslab_core._internal.exchange_position_tracker import (
+    ReportedOutside,
     is_unlabelled_protection,
     on_symbol,
+    passes_through_flat,
     signed_steps,
+    untagged_fill_owner,
 )
 from robottraderslab_core._internal.fees import DEFAULT_FEE_MODE, FeeMode
 from robottraderslab_core._internal.fill_effects import (
@@ -56,10 +61,12 @@ from robottraderslab_core._internal.position_tracker import (
 from robottraderslab_core._internal.price import validate_price
 from robottraderslab_core._internal.quantity import (
     StepCount,
+    exact_share,
     to_quantity,
     to_step_count,
 )
 from robottraderslab_core._internal.rate_limiting import release_lock, try_lock
+from robottraderslab_core._internal.refusals import report_refusal
 from robottraderslab_core._internal.retry import BASE_DELAY_SECONDS, MAX_ATTEMPTS
 from robottraderslab_core._internal.sizing import (
     quantity_from_total_balance,
@@ -93,14 +100,17 @@ __all__ = [
     "ProtectionKind",
     "ProtectionVenue",
     "RESTING_ENTRY_KINDS",
+    "ReportedOutside",
     "StepCount",
     "VENUE_FIRED_SOURCES",
     "attribute_fill_effects",
     "bot_leading_bytes",
     "bot_segment",
     "carries_this_bot",
+    "closing_quantity",
     "drain_tasks",
     "engine_tag_refusal",
+    "exact_share",
     "execute_setting",
     "execute_trading_actions",
     "fetch_account_snapshots",
@@ -108,11 +118,14 @@ __all__ = [
     "is_unlabelled_protection",
     "name_process",
     "on_symbol",
+    "passes_through_flat",
     "position_steps",
     "profile_identity",
     "quantity_from_total_balance",
     "read_instruments",
     "release_lock",
+    "report_action_refusal",
+    "report_refusal",
     "require_not_a_bracket_suffix",
     "require_within_budget",
     "run_async",
@@ -123,6 +136,7 @@ __all__ = [
     "to_quantity",
     "to_step_count",
     "try_lock",
+    "untagged_fill_owner",
     "validate_closing_ratio",
     "validate_price",
     "validate_ratio",

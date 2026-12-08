@@ -18,6 +18,7 @@ async def replace_trailing_stops(
     distance: float,
     activation_price: float | None,
     quantity: float | None,
+    client_order_id: str | None,
 ) -> PlacedOrder:
     """Place the new trailing stop, then cancel every other one resting on the symbol.
 
@@ -31,6 +32,8 @@ async def replace_trailing_stops(
         activation_price: Price the market reaches before the trail starts.
         quantity: Size the new order closes, in the units of the position's
             quantity.
+        client_order_id: Id the new trailing stop is placed under, none for
+            one the venue names alone.
 
     Returns:
         The new trailing stop, under the id it reports among its open orders.
@@ -44,6 +47,7 @@ async def replace_trailing_stops(
             distance,
             activation_price,
             quantity,
+            client_order_id,
         ),
     )
 
@@ -56,10 +60,13 @@ async def replace_trailing_stops_with(
     """Place a trailing stop, then cancel every other one resting on the symbol.
 
     The position holds a trailing stop at every moment of the call, and a
-    placement that raises leaves the earlier ones resting.
+    placement that raises leaves the earlier ones resting. The trailing stop
+    the placement returns is never cancelled, so a placement that returns
+    the trail an earlier attempt left under its client order id keeps it.
 
     Args:
-        place: Places the new trailing stop.
+        place: Places the new trailing stop, under the client order id the
+            caller gives it.
 
     Returns:
         The new trailing stop, under the id it reports among its open orders.

@@ -45,9 +45,11 @@ class UpdatePositionTrailingStopAction(PositionProtectionAction):
     async def execute(self) -> ActionResult:
         """Place the trailing stop unless one rests.
 
-        A rejection is sent once more and one that is refused again is logged
-        at ERROR, and a symbol the venue holds no position on is dropped at
-        INFO, as for a stop-loss.
+        The trailing stop is placed under the action's client order id, so a
+        repeat of the action finds the trail an earlier attempt left resting
+        on a venue that keeps the id. A rejection is sent once more and one
+        that is refused again is logged at ERROR, and a symbol the venue holds
+        no position on is dropped at INFO, as for a stop-loss.
 
         Raises:
             ExchangeTransientError: Propagated for the caller to retry.
@@ -59,6 +61,7 @@ class UpdatePositionTrailingStopAction(PositionProtectionAction):
                     self.exchange.update_position_trailing_stop_ratio,
                     self.symbol,
                     self.distance_ratio,
+                    self.client_order_id,
                 ),
             )
         return ActionResult()
