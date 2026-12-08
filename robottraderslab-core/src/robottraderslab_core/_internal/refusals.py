@@ -30,7 +30,7 @@ def report_refusal(
     is_exit: bool,
     what: str,
 ) -> None:
-    """Report a refusal the venue gave an order at the level it owes.
+    """Report a refusal of an order at the level it owes.
 
     An exit refused is an ERROR, since the strategy's position is not closed,
     unless the venue answers that no position is held, which is an INFO for
@@ -42,7 +42,8 @@ def report_refusal(
         symbol: The market of the order.
         tag: The tag the order's client order id carries, which names the
             profile; None for an order that carries none.
-        error: The venue's answer.
+        error: The venue's answer, or the denial the trading rules gave the
+            order before it was sent.
         is_exit: Whether the order closes exposure the strategy holds.
         what: How the order is named in the line.
     """

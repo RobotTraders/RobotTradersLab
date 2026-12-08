@@ -42,8 +42,9 @@ class FuturesOrderBatchAction(BaseExchangeAction):
     """Several orders placed together, as few requests as the venue allows.
 
     An order the venue's trading rules denied is left out and the others are
-    placed: a denied entry is a WARNING, a denied exit an ERROR naming it as a
-    refused exit, each reported once however often the batch is retried.
+    placed: a denied entry is a WARNING, a denied order that closes exposure (an
+    exit or a reduce-only order) an ERROR naming it as a refused exit, each
+    reported once however often the batch is retried.
 
     Attributes:
         symbol: Symbol of the first order, standing in for the batch in logs.
@@ -55,7 +56,17 @@ class FuturesOrderBatchAction(BaseExchangeAction):
     orders: list[BatchableOrderAction]
     _settled: set[str] = field(default_factory=set, init=False, repr=False)
 
+    @property
+    def is_entry(self) -> bool:
+        """Whether every order of the batch opens or grows exposure and is no exit."""
+        return all(order.is_entry for order in self.orders)
+
     async def execute(self) -> ActionResult:
+        """Place the orders the venue's rules did not deny, as one batch.
+
+        Returns:
+            The outcome of each order the venue accepted.
+        """
         orders = self.orders
         requests = [_to_request(order) for order in orders if order.denial is None]
         if len(requests) != len(orders):
@@ -95,8 +106,10 @@ class OrderModification:
 
 @dataclass(kw_only=True, frozen=True, slots=True)
 class OrderReplacement:
-    """An order this bot did not place is replaced with no client order id, so
-    the venue draws one.
+    """An order this bot did not place is replaced with no client order id of the bot.
+
+    The connector draws one where it gives every order an id, as on Bitget,
+    and the venue does elsewhere.
     """
 
     order_id: str
@@ -110,10 +123,10 @@ class FuturesOrderModifyAction(BaseExchangeAction):
 
     A resting order whose replacement the venue's trading rules denied is
     cancelled, since the order the strategy asked for cannot rest; a denied
-    exit replacement is also an ERROR naming it as a refused exit. However
-    often the batch is retried, each denial is reported once, and the
-    cancels of the resting orders are all sent again on each retry until
-    one attempt settles every one of them.
+    replacement that closes exposure (an exit or a reduce-only order) is also
+    an ERROR naming it as a refused exit. However often the batch is retried,
+    each denial is reported once, and the cancels of the resting orders are all
+    sent again on each retry until one attempt settles every one of them.
 
     Attributes:
         symbol: Symbol of the first modification, standing in for the batch in logs.
@@ -123,7 +136,17 @@ class FuturesOrderModifyAction(BaseExchangeAction):
     modifications: list[OrderReplacement]
     _settled: set[str] = field(default_factory=set, init=False, repr=False)
 
+    @property
+    def is_entry(self) -> bool:
+        """Whether every replacement opens or grows exposure and is no exit."""
+        return all(modification.order.is_entry for modification in self.modifications)
+
     async def execute(self) -> ActionResult:
+        """Reshape the resting orders whose replacements the venue's rules did not deny.
+
+        Returns:
+            The outcome of each replacement the venue accepted.
+        """
         modifications = self.modifications
         requests = _modify_requests(modifications)
         if len(requests) != len(modifications):
@@ -182,7 +205,7 @@ def _to_request(
         trigger_type=order.trigger_type,
         client_order_id=order.client_order_id if with_client_order_id else None,
         params=order.params,
-        is_exit=order.is_exit,
+        is_exit=order.closes_exposure,
     )
 
 
@@ -200,7 +223,7 @@ async def _once(
 def _log_denied(orders: Sequence[BatchableOrderAction]) -> None:
     _report_denied_exits(orders)
     for order in orders:
-        if order.denial is not None and not order.is_exit:
+        if order.denial is not None and not order.closes_exposure:
             logger.warning(
                 "Order left out of its batch (%s): %s", order.symbol, order.denial
             )
@@ -208,7 +231,7 @@ def _log_denied(orders: Sequence[BatchableOrderAction]) -> None:
 
 def _report_denied_exits(orders: Iterable[BatchableOrderAction]) -> None:
     for order in orders:
-        if order.denial is not None and order.is_exit:
+        if order.denial is not None and order.closes_exposure:
             report_refusal(
                 order.symbol,
                 order.tag,

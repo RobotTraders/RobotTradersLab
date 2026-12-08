@@ -9,6 +9,7 @@ from robottraderslab_core._internal.account_snapshot import AccountSnapshot
 from robottraderslab_core._internal.actions.members.tags import profile_tag
 from robottraderslab_core._internal.exchange_position_tracker import (
     ExchangePositionTracker,
+    ReportedOutside,
 )
 from robottraderslab_core._internal.position_tracker import TrackingId
 from robottraderslab_core.exchanges import (
@@ -59,10 +60,10 @@ def test_every_candle_matches_a_recount_of_every_fill_from_scratch(seed, caplog)
     fills_by_candle: list[list[Execution]] = []
     counters = {symbol: 0 for symbol in SYMBOLS}
     latest: dict[Symbol, datetime] = {}
+    last_reported: dict[str, ReportedOutside] = {}
 
     for candle in range(CANDLES):
         opened_at = FIRST_CANDLE_OPEN + candle * CANDLE_LENGTH
-        closed_at = opened_at + CANDLE_LENGTH
         fills_by_candle.append(_fills_of_candle(rng, opened_at, counters, latest))
         every_fill = [fill for fills in fills_by_candle for fill in fills]
         window = [
@@ -75,13 +76,14 @@ def test_every_candle_matches_a_recount_of_every_fill_from_scratch(seed, caplog)
         rng.shuffle(recounted_read)
 
         caplog.clear()
-        asking = tracker.refresh(_snapshot(window, positions), opened_at, closed_at)
+        asking = tracker.refresh(_snapshot(window, positions))
+        reported = dict(tracker.report(FIRST_CANDLE_OPEN))
         reports = sorted(caplog.messages)
         caplog.clear()
         recount = _tracker()
-        recount_asking = recount.refresh(
-            _snapshot(recounted_read, positions), opened_at, closed_at
-        )
+        recount_asking = recount.refresh(_snapshot(recounted_read, positions))
+        recount.restore_reported(last_reported)
+        recounted = dict(recount.report(FIRST_CANDLE_OPEN))
         recount_reports = sorted(caplog.messages)
 
         context = f"seed {seed}, candle {candle}"
@@ -90,6 +92,8 @@ def test_every_candle_matches_a_recount_of_every_fill_from_scratch(seed, caplog)
         assert _external_shares(tracker) == _external_shares(recount), context
         assert asking == recount_asking, context
         assert reports == recount_reports, context
+        assert reported == recounted, context
+        last_reported = reported
 
 
 def _tracker() -> ExchangePositionTracker:
@@ -148,8 +152,9 @@ def _fills_of_candle(
     latest: dict[Symbol, datetime],
 ) -> list[Execution]:
     """Each symbol's fills arrive in the order of their timestamp then id, as
-    a venue books them, with ties on a timestamp, and the first of a candle
-    sometimes lands at the latest timestamp the symbol already folded.
+    a venue numbering none books them, with ties on a timestamp, and the
+    first of a candle sometimes lands at the latest timestamp the symbol
+    already folded.
     """
     fills = []
     for symbol in SYMBOLS:

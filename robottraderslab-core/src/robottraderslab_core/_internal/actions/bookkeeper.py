@@ -1,5 +1,4 @@
 from collections.abc import Iterable, Mapping
-from itertools import chain
 
 from .exceptions import ActionAlreadyExistsError, ActionNotFoundError
 from .members import ActionBuilder, ActionID, BaseExchangeAction, finished
@@ -24,8 +23,23 @@ class BookKeeper:
             action: A finished action, or an order builder, which the
                 bookkeeper finishes with its `build()`.
             after: Actions this one must follow, each already booked. Omitted,
-                it follows every action booked before it; an empty sequence,
-                none.
+                it follows every action ahead of it, except that, on an
+                account whose cycle books an exit or a close at market, the
+                engine orders the market orders, the closes at market and the
+                cancels of a symbol booked without `after` among themselves:
+                a close or a cancel first, then the order that starts the
+                sequence delivering the most of the profiles' exits, an entry
+                weighed by its worst fill, each group of orders linked by a
+                symbol, a wait or a batch weighed apart; past nine market
+                orders or 600 sequences weighed in a group, the first order
+                by rank that leaves the capped exits of its side their room.
+                It sends a limit or trigger
+                exit whose size depends on the market orders of its symbol
+                behind those orders. Every order of a symbol booked after a
+                close of that symbol follows the close. Given, an empty
+                sequence included, it follows the actions it names, and a
+                limit or trigger exit whose size depends on the market orders
+                of its symbol follows those orders as well.
 
         Returns:
             The booked action, to name in a later action's `after`.
@@ -54,12 +68,13 @@ class BookKeeper:
 
         Returns:
             The ids to follow, per action that declared any. An action absent
-            from the mapping follows every action booked before it.
+            from the mapping follows every action ahead of it in the sequence
+            the engine sends.
         """
         return dict(self._waits_for)
 
     def list_actions(self) -> list[BaseExchangeAction]:
-        """Return every booked action, in booking order."""
+        """Return every booked action, in the sequence the engine sends them."""
         return list(self._actions.values())
 
     def _replace_actions(self, actions: Iterable[BaseExchangeAction]) -> None:
@@ -77,26 +92,20 @@ class BookKeeper:
             if action_id in held
         }
 
-    def _replace_with_followers(
+    def _replace_with_waits(
         self,
         actions: Iterable[BaseExchangeAction],
-        followers: Mapping[ActionID, ActionID],
+        waits: Mapping[ActionID, tuple[ActionID, ...]],
     ) -> None:
-        """Replace the actions, then order each follower after its leader.
-
-        The actions are replaced as `_replace_actions` does. A follower runs
-        after the action it follows and after what that action was booked to
-        wait on, its own followers included, when it was booked to wait on
-        anything, and every action booked to wait on the one followed waits
-        for its followers as well.
+        """Replace the actions and what each must follow, both wholesale.
 
         Args:
             actions: Every action to run, in the sequence to run them.
-            followers: Each action of `actions` that stands for part of the work
-                of another, by the id of that other action.
+            waits: What each action follows, by its id; an action absent from
+                it follows every action ahead of it.
         """
-        self._replace_actions(actions)
-        self._waits_for = _with_followers(self._waits_for, followers)
+        self._actions = {action.id: action for action in actions}
+        self._waits_for = dict(waits)
 
 
 def _ids_of(
@@ -105,26 +114,3 @@ def _ids_of(
     if isinstance(after, BaseExchangeAction):
         return (after.id,)
     return tuple(action.id for action in after)
-
-
-def _with_followers(
-    waits: dict[ActionID, tuple[ActionID, ...]],
-    followers: Mapping[ActionID, ActionID],
-) -> dict[ActionID, tuple[ActionID, ...]]:
-    followed: dict[ActionID, list[ActionID]] = {}
-    for follower, leader in followers.items():
-        followed.setdefault(leader, []).append(follower)
-    with_followers = {
-        action_id: (*awaited, *_followers_of(awaited, followed))
-        for action_id, awaited in waits.items()
-    }
-    for follower, leader in followers.items():
-        if leader in waits:
-            with_followers[follower] = (*with_followers[leader], leader)
-    return with_followers
-
-
-def _followers_of(
-    awaited: Iterable[ActionID], followed: Mapping[ActionID, list[ActionID]]
-) -> tuple[ActionID, ...]:
-    return tuple(chain.from_iterable(followed.get(wait, ()) for wait in awaited))

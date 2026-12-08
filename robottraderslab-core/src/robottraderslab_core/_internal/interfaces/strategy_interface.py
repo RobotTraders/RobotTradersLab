@@ -37,7 +37,8 @@ class StrategyProtocol(Protocol):
 
         Args:
             requirements: Where the candles, the account state and the
-                trackers are declared.
+                trackers are declared, and the `memory` the strategy keeps
+                for the next live cycle.
         """
 
     def generate_trading_signals(self, ohlcvs: OHLCVs) -> None:

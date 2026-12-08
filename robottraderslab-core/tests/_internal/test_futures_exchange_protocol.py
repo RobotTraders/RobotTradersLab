@@ -221,8 +221,11 @@ class _TrailingVenue(FuturesExchangeProtocol):
         distance: float,
         activation_price: float | None = None,
         quantity: float | None = None,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
-        self.events.append(f"place:{symbol}:{distance}:{activation_price}:{quantity}")
+        self.events.append(
+            f"place:{symbol}:{distance}:{activation_price}:{quantity}:{client_order_id}"
+        )
         if self.refusal is not None:
             raise self.refusal
         return PlacedOrder(order_id="new-trail")
@@ -260,11 +263,13 @@ class TestReplaceTrailingStops:
     ):
         venue = _TrailingVenue(resting_orders)
 
-        placed_order = await replace_trailing_stops(venue, BTCUSDT, 500.0, 61000.0, 0.5)
+        placed_order = await replace_trailing_stops(
+            venue, BTCUSDT, 500.0, 61000.0, 0.5, "bot-7"
+        )
 
         assert placed_order.order_id == "new-trail"
         assert venue.events == [
-            f"place:{BTCUSDT}:500.0:61000.0:0.5",
+            f"place:{BTCUSDT}:500.0:61000.0:0.5:bot-7",
             f"read:[{BTCUSDT!r}]",
             "cancel:old-trail",
             "cancel:other-trail",
@@ -277,7 +282,7 @@ class TestReplaceTrailingStops:
             [create_resting_order(order_id="new-trail", kind=OrderType.TRAILING_STOP)]
         )
 
-        await replace_trailing_stops(venue, BTCUSDT, 500.0, None, None)
+        await replace_trailing_stops(venue, BTCUSDT, 500.0, None, None, None)
 
         assert [event for event in venue.events if event.startswith("cancel")] == []
 
@@ -288,6 +293,6 @@ class TestReplaceTrailingStops:
         venue.refusal = ExchangeRecoverableError("not started")
 
         with pytest.raises(ExchangeRecoverableError):
-            await replace_trailing_stops(venue, BTCUSDT, 500.0, None, None)
+            await replace_trailing_stops(venue, BTCUSDT, 500.0, None, None, None)
 
-        assert venue.events == [f"place:{BTCUSDT}:500.0:None:None"]
+        assert venue.events == [f"place:{BTCUSDT}:500.0:None:None:None"]

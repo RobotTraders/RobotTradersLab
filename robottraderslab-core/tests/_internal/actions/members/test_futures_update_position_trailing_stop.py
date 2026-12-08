@@ -11,7 +11,11 @@ from robottraderslab_core.exceptions import (
     ExchangeTransientError,
     NoOpenPositionError,
 )
-from robottraderslab_core.exchanges import FuturesExchangeProtocol, PlacedOrder
+from robottraderslab_core.exchanges import (
+    FuturesExchangeProtocol,
+    PlacedOrder,
+    tag_of,
+)
 from robottraderslab_core.futures import UpdatePositionTrailingStopAction
 
 BTCUSDT = Symbol.create("BTC/USDT:USDT")
@@ -39,15 +43,40 @@ def trail_without_one_resting(
     )
 
 
-async def test_the_share_of_the_price_is_set_on_the_symbol(
+async def test_the_share_of_the_price_is_set_on_the_symbol_under_the_actions_id(
     trail_without_one_resting, mock_exchange
 ):
     action_result = await trail_without_one_resting.execute()
 
     mock_exchange.update_position_trailing_stop_ratio.assert_awaited_once_with(
-        BTCUSDT, TRAIL_SHARE
+        BTCUSDT, TRAIL_SHARE, trail_without_one_resting.client_order_id
     )
     assert action_result == ActionResult()
+
+
+async def test_a_repeat_after_a_transient_failure_sends_the_same_client_order_id(
+    trail_without_one_resting, mock_exchange
+):
+    mock_exchange.update_position_trailing_stop_ratio.side_effect = [
+        ExchangeTransientError("answer lost"),
+        PlacedOrder(order_id="trail-1"),
+    ]
+    with pytest.raises(ExchangeTransientError):
+        await trail_without_one_resting.execute()
+
+    await trail_without_one_resting.execute()
+
+    sent_ids = [
+        call.args[2]
+        for call in mock_exchange.update_position_trailing_stop_ratio.await_args_list
+    ]
+    assert sent_ids == [trail_without_one_resting.client_order_id] * 2
+
+
+def test_the_trailing_stops_id_carries_no_tag_so_its_fill_reads_as_no_profiles(
+    trail_without_one_resting,
+):
+    assert tag_of(trail_without_one_resting.client_order_id) is None
 
 
 async def test_the_trailing_stop_placed_is_the_one_held(trail_without_one_resting):

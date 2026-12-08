@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
 from robottraderslab_core._internal import (
     OrderModifyRequest,
@@ -23,6 +23,8 @@ from robottraderslab_core.exceptions import (
 from .futures_exchange_protocol import FuturesExchangeProtocol
 
 logger = logging.getLogger(__name__)
+
+_EXIT_LEFT = "; the position may be left without its exit"
 
 
 def report_order_refusal(
@@ -62,17 +64,37 @@ async def place_overlapped(
     return _collect_placed(requests, outcomes)
 
 
-async def place_in_order(
-    venue: FuturesExchangeProtocol, requests: Sequence[OrderRequest]
+async def place_reduce_only_market_first(
+    venue: FuturesExchangeProtocol, order_requests: Sequence[OrderRequest]
 ) -> list[PlacedOrder | None]:
-    """Place the orders one after another, for a venue that waits on nothing.
+    """Place the reduce-only market orders, then the others once those are answered.
+
+    A reduce-only market order is one without a limit or a trigger price. A
+    reduce-only market order whose send fails in a way the caller retries, or
+    that finds the venue unusable or the bot broken, leaves the other orders
+    unsent.
 
     Returns:
         The placed order for each request, in request order, with None where
         the venue rejected that request.
     """
-    outcomes = await _in_order(_place_one(venue, request) for request in requests)
-    return _collect_placed(requests, outcomes)
+    return await _reduce_only_market_first(venue, order_requests, place_overlapped)
+
+
+async def place_in_order(
+    venue: FuturesExchangeProtocol, requests: Sequence[OrderRequest]
+) -> list[PlacedOrder | None]:
+    """Place the orders one after another, the reduce-only market ones first, for a venue that waits on nothing.
+
+    A reduce-only market order whose send fails in a way the caller retries,
+    or that finds the venue unusable or the bot broken, leaves the other
+    orders unsent.
+
+    Returns:
+        The placed order for each request, in request order, with None where
+        the venue rejected that request.
+    """
+    return await _reduce_only_market_first(venue, requests, _place_each)
 
 
 async def modify_overlapped(
@@ -137,6 +159,47 @@ def _described(request: OrderRequest) -> str:
 
 async def _overlapped[T](calls: Iterable[Awaitable[T]]) -> list[T | BaseException]:
     return await asyncio.gather(*(_capture(call) for call in calls))
+
+
+async def _reduce_only_market_first(
+    venue: FuturesExchangeProtocol,
+    order_requests: Sequence[OrderRequest],
+    place: Callable[
+        [FuturesExchangeProtocol, Sequence[OrderRequest]],
+        Awaitable[list[PlacedOrder | None]],
+    ],
+) -> list[PlacedOrder | None]:
+    placed: list[PlacedOrder | None] = [None] * len(order_requests)
+    reducing = [
+        index
+        for index, order_request in enumerate(order_requests)
+        if _is_reduce_only_market(order_request)
+    ]
+    others = [
+        index
+        for index, order_request in enumerate(order_requests)
+        if not _is_reduce_only_market(order_request)
+    ]
+    for indexes in (reducing, others):
+        outcomes = await place(venue, [order_requests[index] for index in indexes])
+        for index, outcome in zip(indexes, outcomes):
+            placed[index] = outcome
+    return placed
+
+
+def _is_reduce_only_market(order_request: OrderRequest) -> bool:
+    return (
+        order_request.reduce_only
+        and order_request.limit_price is None
+        and order_request.trigger_price is None
+    )
+
+
+async def _place_each(
+    venue: FuturesExchangeProtocol, requests: Sequence[OrderRequest]
+) -> list[PlacedOrder | None]:
+    outcomes = await _in_order(_place_one(venue, request) for request in requests)
+    return _collect_placed(requests, outcomes)
 
 
 async def _in_order[T](calls: Iterable[Awaitable[T]]) -> list[T | BaseException]:
@@ -206,10 +269,13 @@ async def _modify_one(
 ) -> PlacedOrder | None:
     resting = open_orders.get(request.order_id)
     if resting is None:
-        logger.warning(
-            "Order %s (%s) is no longer resting; skipping its modification",
+        closes_exposure = request.order.is_exit
+        logger.log(
+            logging.ERROR if closes_exposure else logging.INFO,
+            "Order %s (%s) is no longer resting; skipping its modification%s",
             request.order_id,
             request.order.symbol,
+            _EXIT_LEFT if closes_exposure else "",
         )
         return None
     replacement = with_resting_reduce_only(request, resting.reduce_only)

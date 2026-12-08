@@ -107,6 +107,34 @@ class AccountProtocol(NamedAccount, Protocol):
         """
         ...
 
+    def _closing_quantity(
+        self,
+        symbol: Symbol,
+        quantity: float,
+        closing_ratio: float,
+        price: float | None,
+    ) -> float:
+        """Return the quantity a close of that share of a position sends.
+
+        Args:
+            symbol: Symbol the position is held on.
+            quantity: The position's size, in the base currency.
+            closing_ratio: The share of the position to close, within (0, 1].
+            price: Price the remainder is measured at for the minimum order
+                value; None leaves the remainder unmeasured.
+
+        Returns:
+            The quantity itself at a ratio of 1, the share cut down to the
+            venue's quantity step, or the quantity again when the remainder
+            would be worth less than the minimum order value.
+
+        Raises:
+            ExchangeRecoverableError: If the share is under one quantity step,
+                or the venue lists no contract for the symbol.
+            BotCriticalError: If the symbol was not declared to the account.
+        """
+        ...
+
     async def _executions_since(
         self,
         since: datetime,

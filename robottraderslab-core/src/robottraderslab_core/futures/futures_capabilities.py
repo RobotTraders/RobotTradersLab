@@ -15,9 +15,10 @@ class FuturesCapabilities:
     on it.
 
     Attributes:
-        reserves_margin_on_pending_orders: Whether the venue locks margin for
-            an order while it rests, so a strategy keeping many orders on the
-            book fills only the ones the free margin covers.
+        reserves_margin_on_resting_limit_orders: Whether the venue locks margin for
+            a limit order while it rests, so a strategy keeping many limit
+            orders on the book fills only the ones the free margin covers; it
+            says nothing of a resting trigger order.
         modifies_resting_orders_in_place: Whether the venue moves a resting
             limit order to a new price and size under the same order id, with
             its attached brackets and label kept; a venue without it serves
@@ -45,7 +46,7 @@ class FuturesCapabilities:
             setting one is not applied and the bot runs the copy.
     """
 
-    reserves_margin_on_pending_orders: bool = False
+    reserves_margin_on_resting_limit_orders: bool = False
     modifies_resting_orders_in_place: bool = True
     labels_trigger_fills: bool = True
     labels_resting_triggers: bool = True

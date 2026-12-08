@@ -1,7 +1,8 @@
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
@@ -398,6 +399,9 @@ class Execution:
             placed outside the strategy.
         effect: What the execution did to the position, None until something
             settles it.
+        sequence: Where the venue numbers a symbol's executions in the order
+            it booked them, this execution's number; None on an execution the
+            venue gave no number.
     """
 
     execution_id: str
@@ -412,6 +416,18 @@ class Execution:
     fee: float | None = None
     client_order_id: str | None = None
     effect: FillEffect | None = None
+    sequence: int | None = None
+
+    @property
+    def venue_order(self) -> tuple[datetime, bool, int, str]:
+        """The key ordering a symbol's executions by the time they filled.
+
+        Executions sharing a timestamp come in the order the venue numbered
+        them where it did, those it numbered ahead of those it did not, and
+        by `execution_id` after that.
+        """
+        sequence = self.sequence
+        return (self.timestamp, sequence is None, sequence or 0, self.execution_id)
 
 
 class FillDescriber(Protocol):
@@ -622,7 +638,54 @@ class PlacedOrder:
     Attributes:
         order_id: The id the venue assigned, which `cancel_order` names the
             order by.
+        get_fill: The venue's read of the fill, made on each call.
     """
 
     order_id: str
     get_fill: Callable[[], Awaitable[VenueFill | None]] = _order_not_filled
+    _fill: VenueFill | asyncio.Future[VenueFill | None] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    async def read_fill(self) -> VenueFill | None:
+        """Read the fill, the venue being asked once for a fill that is there.
+
+        A read that is out is shared by every caller that asks while it is out,
+        and a fill read is kept for the callers after it. A read that finds
+        none is not kept, since a resting order can fill before the next caller
+        asks.
+
+        Returns:
+            The fill, None while the order rests.
+        """
+        held = self._fill
+        if held is None:
+            return await self._read_first()
+        if isinstance(held, asyncio.Future):
+            return await asyncio.shield(held)
+        return held
+
+    async def _read_first(self) -> VenueFill | None:
+        reading: asyncio.Future[VenueFill | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        object.__setattr__(self, "_fill", reading)
+        try:
+            fill = await self.get_fill()
+        except BaseException as error:
+            object.__setattr__(self, "_fill", None)
+            _end_read_with(reading, error)
+            raise
+        object.__setattr__(self, "_fill", fill)
+        reading.set_result(fill)
+        return fill
+
+
+def _end_read_with(
+    reading: asyncio.Future[VenueFill | None], error: BaseException
+) -> None:
+    if isinstance(error, asyncio.CancelledError):
+        reading.cancel()
+        return
+    reading.set_exception(error)
+    reading.exception()

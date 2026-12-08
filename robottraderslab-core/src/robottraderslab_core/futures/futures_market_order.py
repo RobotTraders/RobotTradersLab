@@ -19,6 +19,7 @@ from robottraderslab_core._internal import (
 from robottraderslab_core.exceptions import ExchangeRecoverableError
 
 from .futures_exchange_protocol import FuturesExchangeProtocol
+from .futures_order_exposure import order_closes_exposure, order_opens_exposure
 
 
 @dataclass(kw_only=True, slots=True)
@@ -47,6 +48,16 @@ class FuturesMarketOrderAction(BaseExchangeAction):
     params: VenueParams = NO_VENUE_PARAMS
     on_filled: OnFillRead | None = None
     denial: str | None = None
+
+    @property
+    def closes_exposure(self) -> bool:
+        """Whether the order is booked as an exit or is reduce-only."""
+        return order_closes_exposure(is_exit=self.is_exit, reduce_only=self.reduce_only)
+
+    @property
+    def is_entry(self) -> bool:
+        """Whether the order opens or grows exposure and is no exit."""
+        return order_opens_exposure(is_exit=self.is_exit, reduce_only=self.reduce_only)
 
     async def execute(self) -> ActionResult:
         if self.denial is not None:

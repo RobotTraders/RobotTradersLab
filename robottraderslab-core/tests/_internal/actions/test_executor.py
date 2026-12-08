@@ -1,7 +1,8 @@
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from robottraderslab_core._internal import (
     ActionResult,
     BaseExchangeAction,
     BookKeeper,
+    execute_setting,
     execute_trading_actions,
 )
 from robottraderslab_core.engine import EXECUTOR_LOGGER_NAME
@@ -31,6 +33,11 @@ from robottraderslab_core.exchanges import (
 )
 from robottraderslab_core.futures.futures_limit_order import FuturesLimitOrderAction
 from robottraderslab_core.futures.futures_market_order import FuturesMarketOrderAction
+from robottraderslab_core.futures.futures_order_batch import (
+    FuturesOrderBatchAction,
+    FuturesOrderModifyAction,
+    OrderReplacement,
+)
 
 
 def stamped(fill: VenueFill, kind: OrderType, client_order_id: str) -> OrderFill:
@@ -231,11 +238,74 @@ async def test_a_refused_exit_is_an_error_naming_symbol_profile_and_answer(caplo
     assert "25202 Insufficient balance" in record.getMessage()
 
 
+async def test_a_refused_reduce_only_order_is_an_error(caplog):
+    mock_exchange = exchange_answering(
+        ExchangeRecoverableError("25202 Insufficient balance")
+    )
+    reduce_only_order = FuturesMarketOrderAction(
+        exchange=mock_exchange,
+        symbol="ETH/USDT:USDT",
+        side=OrderSide.SELL,
+        quantity=1.0,
+        reduce_only=True,
+    )
+
+    with caplog.at_level(logging.INFO):
+        await execute_trading_actions([reduce_only_order])
+
+    (record,) = caplog.records
+    assert record.levelno == logging.ERROR
+
+
 async def test_an_exit_that_outlasts_its_attempts_names_its_profile(caplog):
     mock_exchange = exchange_answering(ExchangeTransientError("timeout"))
 
     with caplog.at_level(logging.ERROR):
         await run_an_exit(mock_exchange, max_attempts=1, base_delay=0)
+
+    assert "(ETH/USDT:USDT, profile ETH/USDT:USDT@4h) skipped" in caplog.text
+
+
+def a_reduce_only_limit_order(error: Exception) -> FuturesLimitOrderAction:
+    mock_exchange = Mock(spec=FuturesExchangeProtocol)
+    mock_exchange.place_limit_order = AsyncMock(
+        spec=FuturesExchangeProtocol.place_limit_order, side_effect=error
+    )
+    return FuturesLimitOrderAction(
+        exchange=mock_exchange,
+        symbol="ETH/USDT:USDT",
+        side=OrderSide.SELL,
+        quantity=1.0,
+        price=2000.0,
+        reduce_only=True,
+    )
+
+
+async def test_a_refused_reduce_only_limit_order_is_an_error(caplog):
+    reduce_only_order = a_reduce_only_limit_order(
+        ExchangeRecoverableError("25202 Insufficient balance")
+    )
+
+    with caplog.at_level(logging.INFO):
+        await execute_trading_actions([reduce_only_order])
+
+    (record,) = caplog.records
+    assert record.levelno == logging.ERROR
+
+
+async def test_a_reduce_only_order_that_outlasts_its_attempts_names_its_profile(caplog):
+    mock_exchange = exchange_answering(ExchangeTransientError("timeout"))
+    reduce_only_order = FuturesMarketOrderAction(
+        exchange=mock_exchange,
+        symbol="ETH/USDT:USDT",
+        side=OrderSide.SELL,
+        quantity=0.04,
+        tag="4h",
+        reduce_only=True,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        await execute_trading_actions([reduce_only_order], max_attempts=1, base_delay=0)
 
     assert "(ETH/USDT:USDT, profile ETH/USDT:USDT@4h) skipped" in caplog.text
 
@@ -537,7 +607,7 @@ async def test_transient_error_exhausted(mock_sleep, caplog):
         ),
     ]
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.WARNING):
         await execute_trading_actions(actions, max_attempts=2)
 
     assert mock_exchange.place_market_order.call_count == 2
@@ -545,10 +615,204 @@ async def test_transient_error_exhausted(mock_sleep, caplog):
     skip = next(
         record for record in caplog.records if "skipped after" in record.message
     )
-    assert skip.levelno == logging.ERROR
+    assert skip.levelno == logging.WARNING
     assert skip.getMessage() == (
         "FuturesMarketOrderAction (BTC/USDT) skipped after 2 attempts: 502"
     )
+
+
+@pytest.mark.parametrize(
+    "action_of",
+    [
+        lambda exchange: FuturesMarketOrderAction(
+            exchange=exchange,
+            symbol="BTC/USDT",
+            side=OrderSide.SELL,
+            quantity=1.0,
+            is_exit=True,
+        ),
+        lambda exchange: FuturesMarketOrderAction(
+            exchange=exchange,
+            symbol="BTC/USDT",
+            side=OrderSide.SELL,
+            quantity=1.0,
+            reduce_only=True,
+        ),
+        lambda exchange: RecordedAction(
+            symbol="BTC/USDT",
+            label="one the executor cannot tell as an entry",
+            log=[],
+            error=ExchangeTransientError("502"),
+        ),
+    ],
+    ids=["an exit", "a reduce-only order", "an action not known as an entry"],
+)
+async def test_a_transient_error_exhausted_by_what_closes_or_protects_is_an_error(
+    action_of, caplog
+):
+    mock_exchange = AsyncMock(spec=FuturesExchangeProtocol)
+    mock_exchange.place_market_order.side_effect = ExchangeTransientError("502")
+
+    with caplog.at_level(logging.WARNING):
+        await execute_trading_actions(
+            [action_of(mock_exchange)], max_attempts=2, base_delay=0.0
+        )
+
+    skip = next(
+        record for record in caplog.records if "skipped after" in record.message
+    )
+    assert skip.levelno == logging.ERROR
+
+
+@pytest.mark.parametrize(
+    ("action_of", "level"),
+    [
+        pytest.param(
+            lambda exchange: FuturesLimitOrderAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                side=OrderSide.BUY,
+                quantity=1.0,
+                price=100.0,
+            ),
+            logging.WARNING,
+            id="a limit entry",
+        ),
+        pytest.param(
+            lambda exchange: FuturesLimitOrderAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                side=OrderSide.SELL,
+                quantity=1.0,
+                price=100.0,
+                is_exit=True,
+            ),
+            logging.ERROR,
+            id="a limit exit",
+        ),
+        pytest.param(
+            lambda exchange: FuturesLimitOrderAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                side=OrderSide.SELL,
+                quantity=1.0,
+                price=100.0,
+                reduce_only=True,
+            ),
+            logging.ERROR,
+            id="a reduce-only limit order",
+        ),
+        pytest.param(
+            lambda exchange: FuturesOrderBatchAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                orders=[
+                    FuturesLimitOrderAction(
+                        exchange=exchange,
+                        symbol="BTC/USDT",
+                        side=OrderSide.BUY,
+                        quantity=1.0,
+                        price=100.0,
+                    )
+                ],
+            ),
+            logging.WARNING,
+            id="a batch of entries",
+        ),
+        pytest.param(
+            lambda exchange: FuturesOrderBatchAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                orders=[
+                    FuturesLimitOrderAction(
+                        exchange=exchange,
+                        symbol="BTC/USDT",
+                        side=OrderSide.BUY,
+                        quantity=1.0,
+                        price=100.0,
+                    ),
+                    FuturesMarketOrderAction(
+                        exchange=exchange,
+                        symbol="BTC/USDT",
+                        side=OrderSide.SELL,
+                        quantity=1.0,
+                        is_exit=True,
+                    ),
+                ],
+            ),
+            logging.ERROR,
+            id="a batch holding an exit",
+        ),
+        pytest.param(
+            lambda exchange: FuturesOrderModifyAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                modifications=[
+                    OrderReplacement(
+                        order_id="resting-1",
+                        order=FuturesLimitOrderAction(
+                            exchange=exchange,
+                            symbol="BTC/USDT",
+                            side=OrderSide.BUY,
+                            quantity=1.0,
+                            price=100.0,
+                        ),
+                    )
+                ],
+            ),
+            logging.WARNING,
+            id="a modification of entries",
+        ),
+        pytest.param(
+            lambda exchange: FuturesOrderModifyAction(
+                exchange=exchange,
+                symbol="BTC/USDT",
+                modifications=[
+                    OrderReplacement(
+                        order_id="resting-1",
+                        order=FuturesLimitOrderAction(
+                            exchange=exchange,
+                            symbol="BTC/USDT",
+                            side=OrderSide.BUY,
+                            quantity=1.0,
+                            price=100.0,
+                        ),
+                    ),
+                    OrderReplacement(
+                        order_id="resting-2",
+                        order=FuturesLimitOrderAction(
+                            exchange=exchange,
+                            symbol="BTC/USDT",
+                            side=OrderSide.SELL,
+                            quantity=1.0,
+                            price=100.0,
+                            is_exit=True,
+                        ),
+                    ),
+                ],
+            ),
+            logging.ERROR,
+            id="a modification holding an exit",
+        ),
+    ],
+)
+async def test_a_limit_order_or_a_batch_given_up_on_is_levelled_by_its_orders(
+    action_of, level, caplog
+):
+    mock_exchange = AsyncMock(spec=FuturesExchangeProtocol)
+    mock_exchange.place_limit_order.side_effect = ExchangeTransientError("502")
+    mock_exchange.place_orders.side_effect = ExchangeTransientError("502")
+    mock_exchange.modify_orders.side_effect = ExchangeTransientError("502")
+
+    with caplog.at_level(logging.WARNING):
+        await execute_trading_actions(
+            [action_of(mock_exchange)], max_attempts=2, base_delay=0.0
+        )
+
+    skip = next(
+        record for record in caplog.records if "skipped after" in record.message
+    )
+    assert skip.levelno == level
 
 
 @patch(
@@ -635,6 +899,26 @@ class TestDeclaredDependencies:
         await execute_trading_actions(
             bookkeeper.list_actions(), declared_waits=bookkeeper.declared_waits()
         )
+
+        assert log == ["start cancel", "end cancel", "start place", "end place"]
+
+    async def test_dependent_action_starts_once_a_slow_action_it_follows_ends(self):
+        log: list[str] = []
+        release = asyncio.Event()
+        first = RecordedAction(
+            symbol=self.BTC, label="cancel", log=log, release=release
+        )
+        second = RecordedAction(symbol=self.BTC, label="place", log=log)
+        bookkeeper = self._book((first, ()), (second, first))
+
+        execution = asyncio.create_task(
+            execute_trading_actions(
+                bookkeeper.list_actions(), declared_waits=bookkeeper.declared_waits()
+            )
+        )
+        await first.started.wait()
+        release.set()
+        await execution
 
         assert log == ["start cancel", "end cancel", "start place", "end place"]
 
@@ -928,3 +1212,61 @@ async def test_a_client_order_id_the_venue_reports_on_a_fill_is_kept():
         await post_callback()
 
     assert fill_callback.await_args.args[0].client_order_id == "reported-by-the-venue"
+
+
+@dataclass(kw_only=True, slots=True)
+class Answering(BaseExchangeAction):
+    answer: ActionResult | Exception
+
+    async def execute(self) -> ActionResult:
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def answering(answer: ActionResult | Exception) -> Answering:
+    return Answering(symbol=Symbol.create("BTC/USDT:USDT"), answer=answer)
+
+
+async def test_a_setting_the_venue_refuses_is_not_carried_out():
+    refused = answering(ExchangeRecoverableError("40754 refused"))
+
+    carried_out = await execute_setting(refused)
+
+    assert carried_out is False
+
+
+async def test_a_setting_the_venue_accepts_is_carried_out():
+    accepted = answering(ActionResult())
+
+    carried_out = await execute_setting(accepted)
+
+    assert carried_out is True
+
+
+@dataclass(kw_only=True, slots=True)
+class Misanswering(BaseExchangeAction):
+    answer: object
+
+    async def execute(self) -> ActionResult:
+        return cast(ActionResult, self.answer)
+
+
+def misanswering(answer: object) -> Misanswering:
+    return Misanswering(symbol=Symbol.create("BTC/USDT:USDT"), answer=answer)
+
+
+async def test_a_setting_answered_with_no_action_result_is_not_carried_out():
+    misanswered = misanswering(SimpleNamespace(orders=()))
+
+    carried_out = await execute_setting(misanswered)
+
+    assert carried_out is False
+
+
+async def test_an_action_answered_with_no_action_result_leaves_no_callback():
+    misanswered = misanswering({"orders": []})
+
+    callbacks = await execute_trading_actions([misanswered])
+
+    assert callbacks == []

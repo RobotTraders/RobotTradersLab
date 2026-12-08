@@ -15,9 +15,10 @@ def attribute_fill_effects(
     """Only a complete stream can be attributed: each execution is placed by
     where the symbol ended up, so one held back shifts every older one.
 
-    Executions sharing an instant are walked in the reverse of the order the
-    venue booked them, so the one that took the position to zero is the last
-    of them.
+    Executions sharing an instant are walked in the reverse of the order
+    `Execution.venue_order` gives them, the venue's own where it numbers its
+    executions and their ids' otherwise, so the one that took the position to
+    zero is the last of them.
 
     Args:
         executions: Every execution read for one account, whatever symbol.
@@ -48,7 +49,7 @@ def settle_booked_fill(
         order_fill: A fill the executor reported, naming no effect.
         executions: The attributed executions of the fill's order.
     """
-    chronological = sorted(executions, key=attrgetter("timestamp"))
+    chronological = sorted(executions, key=attrgetter("venue_order"))
     if not chronological:
         return order_fill
     effects = [e.effect for e in chronological if e.effect is not None]
@@ -79,7 +80,7 @@ def _signed_quantity(position: PositionSnapshot | None) -> Decimal:
 def _walk_back(stream: list[Execution], ended_on: Decimal) -> dict[str, FillEffect]:
     effects: dict[str, FillEffect] = {}
     after = ended_on
-    for execution in reversed(sorted(stream, key=lambda one: one.timestamp)):
+    for execution in reversed(sorted(stream, key=attrgetter("venue_order"))):
         before = after - _signed_delta(execution)
         effect = _effect_between(before, after)
         if effect is not None:
