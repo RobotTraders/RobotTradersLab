@@ -49,7 +49,7 @@ class DiscordHandler(logging.Handler):
     def __init__(
         self,
         webhook_url: str,
-        level: int = logging.WARNING,
+        level: int = logging.ERROR,
         bot_name: str | None = None,
         timeout_seconds: float = 10.0,
         max_retries: int = 3,
@@ -180,12 +180,14 @@ class DiscordHandler(logging.Handler):
             self._disable(f"permanent send failure: {send_error}")
             return
         if _is_rate_limit_hold(send_error):
-            logger.error("Dropping a log record: %s", send_error)
+            logger.warning("Dropping a log record: %s", send_error)
             return
         if _is_message_rejection(send_error):
-            logger.error("Discord rejected a log message, dropping it: %s", send_error)
+            logger.warning(
+                "Discord rejected a log message, dropping it: %s", send_error
+            )
             return
-        logger.error("Dropping a log record: %s", send_error)
+        logger.warning("Dropping a log record: %s", send_error)
         self._consecutive_failures += 1
         if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
             self._disable(

@@ -75,10 +75,32 @@ def test_description_is_capped_at_the_discord_limit(handler, venue):
     assert len(embed["description"]) == MAX_DESCRIPTION_LENGTH
 
 
-def test_default_level_is_warning(venue):
+def test_default_level_is_error(venue):
     handler = DiscordHandler(webhook_url=venue.url())
 
-    assert handler.level == logging.WARNING
+    assert handler.level == logging.ERROR
+
+
+def test_a_configured_handler_with_no_level_forwards_an_error_and_no_warning(venue):
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "handlers": {
+                "discord": {
+                    "class": "robottraderslab_discord_notifications.DiscordHandler",
+                    "webhook_url": venue.url(),
+                }
+            },
+            "root": {"level": "DEBUG", "handlers": ["discord"]},
+        }
+    )
+
+    logging.getLogger().warning("A line the bot handled")
+    logging.getLogger().error("A line that asks something")
+    logging.getLogger().handlers[0].flush()
+
+    sent = [arrival.body["embeds"][0]["description"] for arrival in venue.arrivals]
+    assert sent == ["A line that asks something"]
 
 
 def test_dictconfig_integration(venue):
@@ -242,16 +264,18 @@ class TestFeedbackLoopGuard:
     ):
         rejections = MAX_CONSECUTIVE_FAILURES + 3
         venue.status = HTTPStatus.BAD_REQUEST
+        venue.limit = rejections
         handler = DiscordHandler(webhook_url=venue.url(), level=logging.WARNING)
         logger = _logging_to(handler, "external_rejected", logging.WARNING)
 
-        with caplog.at_level(logging.ERROR):
+        with caplog.at_level(logging.WARNING):
             for index in range(rejections):
                 logger.warning(f"Rejected message {index}")
             handler.flush()
 
         assert len(venue.arrivals) == rejections
         assert caplog.text.count("Discord rejected a log message") == rejections
+        assert {record.levelno for record in caplog.records} == {logging.WARNING}
 
     def test_a_record_lost_to_a_server_error_is_said(self, venue, caplog):
         attempts = DEFAULT_MAX_RETRIES + 1
@@ -263,12 +287,13 @@ class TestFeedbackLoopGuard:
         )
         logger = _logging_to(handler, "external_server_error", logging.WARNING)
 
-        with caplog.at_level(logging.ERROR):
+        with caplog.at_level(logging.WARNING):
             logger.warning("Lost to a server error")
             handler.flush()
 
         assert len(venue.arrivals) == attempts
         assert "Dropping a log record: Discord server error 500" in caplog.text
+        assert {record.levelno for record in caplog.records} == {logging.WARNING}
 
     def test_a_record_dropped_on_a_refusal_names_the_webhook_and_the_tier(
         self, venue, caplog
@@ -280,13 +305,14 @@ class TestFeedbackLoopGuard:
         )
         logger = _logging_to(handler, "external_refused", logging.WARNING)
 
-        with caplog.at_level(logging.ERROR):
+        with caplog.at_level(logging.WARNING):
             logger.warning("Refused message")
             handler.flush()
 
         assert "Dropping a log record" in caplog.text
         assert f"webhook {WEBHOOK_ID}" in caplog.text
         assert "webhook tier" in caplog.text
+        assert {record.levelno for record in caplog.records} == {logging.WARNING}
 
     def test_the_handler_keeps_sending_after_a_refusal(self, venue, caplog):
         venue.refuse_everything = True
