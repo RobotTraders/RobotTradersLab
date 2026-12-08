@@ -1,9 +1,11 @@
+import os
 from pathlib import Path
 
 import pytest
 
 from robottraderslab._internal import (
     mark_root,
+    replace_file,
     scheduler_file,
     tool_file,
     workspace_root,
@@ -101,3 +103,19 @@ def test_the_workspace_of_a_relative_path_is_the_resolved_folder(tmp_path, monke
     monkeypatch.chdir(tmp_path / "workspace")
 
     assert workspace_root(Path("pilot") / "bot.toml") == tmp_path / "workspace"
+
+
+def test_the_new_bytes_are_synced_to_disk_before_they_replace_the_old_file(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "state.json"
+    target.write_bytes(b"old")
+    target_when_synced: list[bytes] = []
+    monkeypatch.setattr(
+        os, "fsync", lambda _descriptor: target_when_synced.append(target.read_bytes())
+    )
+
+    replace_file(target, b"new")
+
+    assert target_when_synced == [b"old"]
+    assert target.read_bytes() == b"new"

@@ -1,4 +1,5 @@
 from collections.abc import Callable, Sequence
+from copy import copy
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import pytest
 from robottraderslab import Symbol
 from robottraderslab.exchanges import (
     FuturesExchangeProtocol,
+    Instrument,
     MarginMode,
     OrderProtocol,
     OrderSide,
@@ -29,12 +31,19 @@ from robottraderslab.futures import (
     UpdatePositionTrailingStopAction,
 )
 from robottraderslab.live.exit_only import ExitOnlyDecision, restrict_symbol
-from robottraderslab_core.engine import OrderReplacement, to_step_count
+from robottraderslab_core.engine import (
+    AccountProtocol,
+    OrderReplacement,
+    closing_quantity,
+    to_step_count,
+)
 from robottraderslab_core.exchanges import BaseExchangeAction, StopLoss, TakeProfit
 
 BTC = Symbol.create("BTC/USDT:USDT")
 ETH = Symbol.create("ETH/USDT:USDT")
 OTHER_BOTS_ID = "aaaaaa000000-1-grid"
+QUANTITY_STEP = 0.01
+MINIMUM_ORDER_VALUE = 100.0
 
 
 @pytest.fixture
@@ -98,6 +107,7 @@ def _decide(
     open_orders: Sequence[OrderProtocol] = (),
     *,
     labels_resting_triggers: bool = True,
+    minimum_order_value: float | None = None,
 ) -> ExitOnlyDecision:
     return restrict_symbol(
         BTC,
@@ -105,6 +115,7 @@ def _decide(
         position,
         open_orders,
         labels_resting_triggers=labels_resting_triggers,
+        account=_account(minimum_order_value),
     )
 
 
@@ -165,21 +176,26 @@ class TestSettings:
 
 
 class TestMarketOrders:
-    def test_an_order_closing_within_the_position_is_kept_as_booked(self, make_market):
-        exit_order = make_market(OrderSide.SELL, 1.0)
+    def test_an_order_closing_within_the_position_goes_reduce_only_under_its_id(
+        self, make_market
+    ):
+        exit_order = make_market(OrderSide.SELL, 1.0, tag="1h-exit")
 
         decision = _decide([exit_order], _position(1.0))
 
-        assert decision.actions == (exit_order,)
-        assert decision.actions[0] is exit_order
+        sent = decision.actions[0]
+        assert sent.reduce_only is True
+        assert sent.id == exit_order.id
+        assert sent.client_order_id == exit_order.client_order_id
+        assert sent.quantity == 1.0
         assert decision.cut == ()
 
-    def test_an_order_closing_a_short_is_kept(self, make_market):
+    def test_an_order_closing_a_short_goes_reduce_only(self, make_market):
         exit_order = make_market(OrderSide.BUY, 1.0)
 
         decision = _decide([exit_order], _position(1.0, PositionSide.SHORT))
 
-        assert decision.actions == (exit_order,)
+        assert decision.actions == (_reduce_only_copy(exit_order),)
 
     def test_an_order_closing_within_the_position_goes_without_its_protections(
         self, make_market
@@ -209,7 +225,39 @@ class TestMarketOrders:
 
         assert exit_order.stop_loss is stop_loss
 
-    def test_an_order_larger_than_the_position_is_cut_to_it(self, make_market):
+    def test_the_booked_order_is_left_unflagged_when_its_reduce_only_copy_is_sent(
+        self, make_market
+    ):
+        exit_order = make_market(OrderSide.SELL, 0.5)
+
+        decision = _decide([exit_order], _position(1.0))
+
+        assert decision.actions[0].reduce_only is True
+        assert exit_order.reduce_only is False
+
+    def test_the_forecast_counts_a_closing_order_whole_for_the_resting_entries(
+        self, make_market, make_resting
+    ):
+        exit_order = make_market(OrderSide.SELL, 2.0)
+        resting = make_resting(quantity=1.0, remaining_quantity=1.0)
+
+        decision = _decide([exit_order], _position(2.0), [resting])
+
+        assert decision.cancelled == (resting,)
+
+    def test_a_resting_entry_filling_exactly_what_the_order_leaves_is_left(
+        self, make_market, make_resting
+    ):
+        exit_order = make_market(OrderSide.SELL, 0.4)
+        resting = make_resting(quantity=0.6, remaining_quantity=0.6)
+
+        decision = _decide([exit_order], _position(1.0), [resting])
+
+        assert decision.cancelled == ()
+
+    def test_an_order_larger_than_the_position_goes_whole_reduce_only(
+        self, make_market
+    ):
         exit_order = make_market(
             OrderSide.SELL, 3.0, stop_loss=StopLoss(trigger_price=90.0)
         )
@@ -217,45 +265,28 @@ class TestMarketOrders:
         decision = _decide([exit_order], _position(1.0))
 
         sent = decision.actions[0]
-        assert sent.quantity == pytest.approx(1.0)
+        assert sent.quantity == 3.0
+        assert sent.reduce_only is True
         assert sent.stop_loss is None
-        assert decision.cut[0].original is exit_order
-        assert decision.cut[0].quantity == pytest.approx(1.0)
+        assert decision.cut == ()
 
-    def test_the_cut_order_keeps_the_id_the_booking_gave_it(self, make_market):
-        exit_order = make_market(OrderSide.SELL, 3.0, tag="1h-exit")
-
-        decision = _decide([exit_order], _position(1.0))
-
-        assert decision.actions[0].id == exit_order.id
-        assert decision.actions[0].client_order_id == exit_order.client_order_id
-
-    def test_the_booked_order_is_left_at_its_quantity_when_it_is_cut(self, make_market):
-        exit_order = make_market(OrderSide.SELL, 3.0)
-
-        _decide([exit_order], _position(1.0))
-
-        assert exit_order.quantity == 3.0
-
-    def test_a_second_order_after_the_first_used_the_position_up_is_dropped(
-        self, make_market
+    @pytest.mark.parametrize(
+        "first_quantity", [1.0, 0.6], ids=["nothing left", "part left"]
+    )
+    def test_a_second_order_goes_whole_whatever_the_first_left(
+        self, make_market, first_quantity
     ):
-        first = make_market(OrderSide.SELL, 1.0)
-        second = make_market(OrderSide.SELL, 1.0)
-
-        decision = _decide([first, second], _position(1.0))
-
-        assert decision.actions == (first,)
-        assert decision.dropped == (second,)
-
-    def test_the_second_of_two_orders_is_cut_to_what_the_first_left(self, make_market):
-        first = make_market(OrderSide.SELL, 0.6)
+        first = make_market(OrderSide.SELL, first_quantity)
         second = make_market(OrderSide.SELL, 0.6)
 
         decision = _decide([first, second], _position(1.0))
 
-        assert decision.actions[1].quantity == pytest.approx(0.4)
-        assert decision.cut[0].original is second
+        assert decision.actions == (
+            _reduce_only_copy(first),
+            _reduce_only_copy(second),
+        )
+        assert decision.dropped == ()
+        assert decision.cut == ()
 
     def test_an_order_on_the_positions_side_is_dropped(self, make_market):
         entry = make_market(OrderSide.BUY, 1.0)
@@ -297,23 +328,38 @@ class TestMarketOrders:
 
         assert decision.actions == (flagged,)
 
-    def test_a_reduce_only_order_closing_the_position_uses_it_up(self, make_market):
+    def test_a_reduce_only_order_closing_the_position_uses_it_up(
+        self, make_market, make_resting
+    ):
         flagged = make_market(OrderSide.SELL, 1.0, reduce_only=True)
-        exit_order = make_market(OrderSide.SELL, 1.0)
+        resting = make_resting(quantity=0.1, remaining_quantity=0.1)
 
-        decision = _decide([flagged, exit_order], _position(1.0))
+        decision = _decide([flagged], _position(1.0), [resting])
 
-        assert decision.dropped == (exit_order,)
+        assert decision.cancelled == (resting,)
 
     def test_a_reduce_only_order_on_the_positions_side_uses_nothing_up(
-        self, make_market
+        self, make_market, make_resting
     ):
         flagged = make_market(OrderSide.BUY, 5.0, reduce_only=True)
-        exit_order = make_market(OrderSide.SELL, 1.0)
+        resting = make_resting(quantity=1.0, remaining_quantity=1.0)
 
-        decision = _decide([flagged, exit_order], _position(1.0))
+        decision = _decide([flagged], _position(1.0), [resting])
 
-        assert decision.actions == (flagged, exit_order)
+        assert decision.cancelled == ()
+
+    def test_an_order_over_the_position_counts_what_remains_toward_the_end_of_the_exposure(
+        self, venue, make_market, make_resting
+    ):
+        exit_order = make_market(OrderSide.SELL, 3.0)
+        protection = make_resting(
+            order_id="sl-1", kind=OrderType.STOP_LOSS, reduce_only=True
+        )
+        cancel = CancelOrderByIdAction(exchange=venue, symbol=BTC, order_id="sl-1")
+
+        decision = _decide([exit_order, cancel], _position(2.0), [protection])
+
+        assert decision.dropped == ()
 
 
 class TestCloses:
@@ -331,15 +377,15 @@ class TestCloses:
 
         assert decision.actions == (close,)
 
-    def test_a_close_of_the_whole_position_uses_it_up(self, venue, make_market):
+    def test_a_close_of_the_whole_position_uses_it_up(self, venue, make_resting):
         close = ClosePositionAction(exchange=venue, symbol=BTC)
-        exit_order = make_market(OrderSide.SELL, 0.1)
+        resting = make_resting(quantity=0.1, remaining_quantity=0.1)
 
-        decision = _decide([close, exit_order], _position(1.0))
+        decision = _decide([close], _position(1.0), [resting])
 
-        assert decision.dropped == (exit_order,)
+        assert decision.cancelled == (resting,)
 
-    def test_a_close_of_a_share_may_close_the_whole_position_so_a_market_order_after_it_is_dropped(
+    def test_a_market_order_after_a_close_of_a_share_is_let_through_reduce_only(
         self, venue, make_market
     ):
         close = ClosePositionAction(exchange=venue, symbol=BTC, closing_ratio=0.5)
@@ -347,9 +393,37 @@ class TestCloses:
 
         decision = _decide([close, exit_order], _position(1.0))
 
-        assert decision.dropped == (exit_order,)
+        assert decision.actions == (close, _reduce_only_copy(exit_order))
+        assert decision.dropped == ()
 
-    def test_a_market_order_booked_ahead_of_a_close_of_a_share_is_counted_as_it_is(
+    @pytest.mark.parametrize(
+        "cancel_of",
+        [
+            lambda venue: CancelOrderByIdAction(
+                exchange=venue, symbol=BTC, order_id="sl-1"
+            ),
+            lambda venue: CancelOrdersForSymbolAction(
+                exchange=venue, symbol=BTC, order_tag="sl"
+            ),
+        ],
+        ids=["by id", "by the sl tag"],
+    )
+    def test_a_market_order_after_a_close_of_a_share_leaves_the_stop_loss_standing(
+        self, venue, make_market, make_resting, cancel_of
+    ):
+        close = ClosePositionAction(exchange=venue, symbol=BTC, closing_ratio=0.5)
+        exit_order = make_market(OrderSide.SELL, 0.5)
+        protection = make_resting(
+            order_id="sl-1", kind=OrderType.STOP_LOSS, reduce_only=True
+        )
+        cancel = cancel_of(venue)
+
+        decision = _decide([close, exit_order, cancel], _position(1.0), [protection])
+
+        assert decision.actions == (close, _reduce_only_copy(exit_order))
+        assert decision.dropped == (cancel,)
+
+    def test_a_market_order_booked_ahead_of_a_close_of_a_share_goes_reduce_only(
         self, venue, make_market
     ):
         exit_order = make_market(OrderSide.SELL, 0.8)
@@ -357,7 +431,7 @@ class TestCloses:
 
         decision = _decide([exit_order, close], _position(1.0))
 
-        assert decision.actions == (exit_order, close)
+        assert decision.actions == (_reduce_only_copy(exit_order), close)
 
     def test_a_close_of_a_share_leaves_a_resting_order_nothing_to_hold(
         self, venue, make_resting
@@ -380,6 +454,42 @@ class TestCloses:
 
         assert decision.dropped == (cancel,)
 
+    def test_a_close_of_a_share_that_takes_the_whole_position_ends_the_exposure(
+        self, venue, make_resting
+    ):
+        close = ClosePositionAction(exchange=venue, symbol=BTC, closing_ratio=0.5)
+        protection = make_resting(
+            order_id="sl-1", kind=OrderType.STOP_LOSS, reduce_only=True
+        )
+        cancel = CancelOrderByIdAction(exchange=venue, symbol=BTC, order_id="sl-1")
+
+        decision = _decide(
+            [close, cancel],
+            _position(1.0),
+            [protection],
+            minimum_order_value=MINIMUM_ORDER_VALUE,
+        )
+
+        assert decision.dropped == ()
+
+    def test_a_close_of_a_share_whose_remainder_is_worth_the_minimum_leaves_the_exposure(
+        self, venue, make_resting
+    ):
+        close = ClosePositionAction(exchange=venue, symbol=BTC, closing_ratio=0.5)
+        protection = make_resting(
+            order_id="sl-1", kind=OrderType.STOP_LOSS, reduce_only=True
+        )
+        cancel = CancelOrderByIdAction(exchange=venue, symbol=BTC, order_id="sl-1")
+
+        decision = _decide(
+            [close, cancel],
+            _position(1.0),
+            [protection],
+            minimum_order_value=MINIMUM_ORDER_VALUE / 10,
+        )
+
+        assert decision.dropped == (cancel,)
+
     def test_a_close_resting_at_a_limit_price_is_kept_whatever_the_market_orders_leave(
         self, venue, make_market
     ):
@@ -390,7 +500,7 @@ class TestCloses:
 
         decision = _decide([resting_close, exit_order], _position(1.0))
 
-        assert decision.actions == (resting_close, exit_order)
+        assert decision.actions == (resting_close, _reduce_only_copy(exit_order))
 
     def test_a_close_of_a_share_resting_at_a_limit_price_drops_a_limit_order_beside_it(
         self, venue, make_limit
@@ -478,6 +588,21 @@ class TestRestingOrdersBooked:
         assert decision.actions[0].quantity == pytest.approx(1.0)
         assert decision.cut[0].original is exit_limit
 
+    def test_the_cut_order_keeps_the_id_the_booking_gave_it(self, make_limit):
+        exit_limit = make_limit(OrderSide.SELL, 3.0, tag="1h-exit")
+
+        decision = _decide([exit_limit], _position(1.0))
+
+        assert decision.actions[0].id == exit_limit.id
+        assert decision.actions[0].client_order_id == exit_limit.client_order_id
+
+    def test_the_booked_order_is_left_at_its_quantity_when_it_is_cut(self, make_limit):
+        exit_limit = make_limit(OrderSide.SELL, 3.0)
+
+        _decide([exit_limit], _position(1.0))
+
+        assert exit_limit.quantity == 3.0
+
     def test_a_trigger_market_order_is_counted_as_a_resting_order(self, make_market):
         trigger = make_market(OrderSide.SELL, 0.5, trigger_price=95.0)
         market = make_market(OrderSide.SELL, 0.8)
@@ -485,7 +610,7 @@ class TestRestingOrdersBooked:
         decision = _decide([trigger, market], _position(1.0))
 
         assert decision.actions[0].quantity == pytest.approx(0.2)
-        assert decision.actions[1] is market
+        assert decision.actions[1] == _reduce_only_copy(market)
 
     def test_the_cycles_market_orders_are_counted_before_a_limit_order_booked_ahead_of_them(
         self, make_market, make_limit
@@ -496,7 +621,7 @@ class TestRestingOrdersBooked:
         decision = _decide([resting, market], _position(1.0))
 
         assert decision.actions[0].quantity == pytest.approx(0.2)
-        assert decision.actions[1] is market
+        assert decision.actions[1] == _reduce_only_copy(market)
 
     def test_a_limit_order_after_the_position_is_used_up_is_dropped(
         self, make_market, make_limit
@@ -770,7 +895,7 @@ class TestCancels:
 
         decision = _decide([exit_order, cancel], _position(1.0), [protection])
 
-        assert decision.actions == (exit_order, cancel)
+        assert decision.actions == (_reduce_only_copy(exit_order), cancel)
 
     def test_a_cancel_by_id_booked_before_the_closing_order_is_kept_all_the_same(
         self, venue, make_market, make_resting
@@ -783,7 +908,7 @@ class TestCancels:
 
         decision = _decide([cancel, exit_order], _position(1.0), [protection])
 
-        assert decision.actions == (cancel, exit_order)
+        assert decision.actions == (cancel, _reduce_only_copy(exit_order))
 
     def test_a_cancel_by_id_of_a_protection_is_dropped_when_the_cycle_closes_part_of_the_position(
         self, venue, make_market, make_resting
@@ -834,7 +959,7 @@ class TestCancels:
 
         decision = _decide([exit_order, cancel], _position(1.0))
 
-        assert decision.actions == (exit_order, cancel)
+        assert decision.actions == (_reduce_only_copy(exit_order), cancel)
 
     def test_a_cancel_of_every_order_is_dropped_while_the_symbol_holds_a_position(
         self, venue
@@ -958,7 +1083,7 @@ class TestModifications:
         decision = _decide([exit_order, modify], _position(1.0), [resting])
 
         assert decision.cancelled == (resting,)
-        assert decision.actions == (exit_order,)
+        assert decision.actions == (_reduce_only_copy(exit_order),)
 
     def test_a_modification_on_a_symbol_holding_no_position_is_dropped(
         self, venue, make_limit, make_resting
@@ -1079,10 +1204,10 @@ class TestBatches:
         assert sent.symbol == ETH
 
     def test_the_members_of_a_batch_are_counted_in_booking_order(
-        self, venue, make_market
+        self, venue, make_limit
     ):
-        first = make_market(OrderSide.SELL, 0.7)
-        second = make_market(OrderSide.SELL, 0.7)
+        first = make_limit(OrderSide.SELL, 0.7)
+        second = make_limit(OrderSide.SELL, 0.7)
         batch = FuturesOrderBatchAction(
             exchange=venue, symbol=BTC, orders=[first, second]
         )
@@ -1094,10 +1219,10 @@ class TestBatches:
         assert sent.orders[1].quantity == pytest.approx(0.3)
 
     def test_a_cut_member_is_counted_with_the_standalone_orders_of_the_symbol(
-        self, venue, make_market
+        self, venue, make_limit
     ):
-        standalone = make_market(OrderSide.SELL, 0.7)
-        member = make_market(OrderSide.SELL, 0.7)
+        standalone = make_limit(OrderSide.SELL, 0.7)
+        member = make_limit(OrderSide.SELL, 0.7)
         batch = FuturesOrderBatchAction(exchange=venue, symbol=BTC, orders=[member])
 
         decision = _decide([standalone, batch], _position(1.0))
@@ -1105,9 +1230,32 @@ class TestBatches:
         assert decision.actions[1].orders[0].quantity == pytest.approx(0.3)
 
 
-def test_the_quantity_cut_is_a_whole_number_of_steps(make_market):
-    exit_order = make_market(OrderSide.SELL, 3.0)
+def test_the_quantity_cut_is_a_whole_number_of_steps(make_limit):
+    exit_limit = make_limit(OrderSide.SELL, 3.0)
 
-    decision = _decide([exit_order], _position(0.123456789))
+    decision = _decide([exit_limit], _position(0.123456789))
 
     assert to_step_count(decision.actions[0].quantity) == to_step_count(0.123456789)
+
+
+def _reduce_only_copy(order: FuturesMarketOrderAction) -> FuturesMarketOrderAction:
+    sent = copy(order)
+    sent.reduce_only = True
+    return sent
+
+
+def _account(minimum_order_value: float | None = None) -> Mock:
+    instrument = Instrument(
+        quantity_step=QUANTITY_STEP,
+        minimum_order_value=minimum_order_value,
+        maximum_leverage=None,
+        maximum_order_quantity=None,
+        maximum_market_order_quantity=None,
+    )
+    account = Mock(spec=AccountProtocol)
+    account._closing_quantity.side_effect = (
+        lambda symbol, quantity, closing_ratio, price: closing_quantity(
+            instrument, symbol, quantity, closing_ratio, price=price
+        )
+    )
+    return account

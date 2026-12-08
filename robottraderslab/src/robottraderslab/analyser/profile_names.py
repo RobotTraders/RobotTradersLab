@@ -27,18 +27,24 @@ def name_profiles(
     """
     if trades.empty or not profiles:
         return trades
-    identities = _identities_by_symbol(profiles)
+    identities = identities_by_symbol(profiles)
     named = trades.copy()
     named[_PROFILE_NAME_COLUMN] = [
-        _identity_of(str(symbol), tag, identities)
+        identity_of(str(symbol), tag, identities)
         for symbol, tag in zip(named[_SYMBOL_KEY], named[_TAG_KEY])
     ]
     return named
 
 
-def _identities_by_symbol(
+def identities_by_symbol(
     profiles: Sequence[dict[str, Any]],
 ) -> dict[str, dict[str, str]]:
+    """Return, for each symbol a profile trades, its profiles' names by tag.
+
+    Args:
+        profiles: The configurations the strategy ran, each holding a symbol
+            and a timeframe, and a tag where several share a market.
+    """
     identities: dict[str, dict[str, str]] = defaultdict(dict)
     for profile in profiles:
         symbol = str(Symbol.create(profile[_SYMBOL_KEY]))
@@ -50,9 +56,19 @@ def _identities_by_symbol(
     return identities
 
 
-def _identity_of(
+def identity_of(
     symbol: str, tag: object, identities: dict[str, dict[str, str]]
 ) -> str | None:
+    """Return the name of the profile an order of the symbol carrying the tag belongs to.
+
+    A market one profile trades names that profile whatever the tag; a
+    market several share names the profile the tag is the tag of, and none
+    when the tag names none of them.
+
+    Args:
+        identities: The profiles' names by tag for each symbol, as
+            `identities_by_symbol` returns them.
+    """
     by_tag = identities.get(symbol)
     if by_tag is None:
         return None

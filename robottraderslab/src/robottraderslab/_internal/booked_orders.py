@@ -1,3 +1,4 @@
+import logging
 from collections.abc import (
     Callable,
     Collection,
@@ -10,7 +11,15 @@ from copy import copy
 from dataclasses import replace
 from typing import Any
 
-from robottraderslab_core.engine import ActionID, StepCount
+from robottraderslab_core import Symbol
+from robottraderslab_core.engine import (
+    AccountProtocol,
+    ActionID,
+    StepCount,
+    to_quantity,
+    to_step_count,
+)
+from robottraderslab_core.exceptions import ExchangeRecoverableError
 from robottraderslab_core.exchanges import BaseExchangeAction
 from robottraderslab_core.futures import (
     BatchableOrderAction,
@@ -20,6 +29,11 @@ from robottraderslab_core.futures import (
     FuturesOrderBatchAction,
     FuturesOrderModifyAction,
 )
+
+logger = logging.getLogger(__name__)
+
+type Booked = BatchableOrderAction | ClosePositionAction
+type Item = tuple[BaseExchangeAction, Booked]
 
 
 def rebuilt_actions(
@@ -70,9 +84,7 @@ def carried_items(
         yield carrier, order
 
 
-def booked_items(
-    actions: Iterable[BaseExchangeAction],
-) -> Iterator[tuple[BaseExchangeAction, BatchableOrderAction | ClosePositionAction]]:
+def booked_items(actions: Iterable[BaseExchangeAction]) -> Iterator[Item]:
     """Yield each order and each close the actions place, with its action.
 
     The action is the order's own, or the batch the order is a member of. The
@@ -88,14 +100,58 @@ def booked_items(
             yield action, action
 
 
-def closed_steps(steps: StepCount, closing_ratio: float) -> StepCount:
-    """Return how many of the steps a close of that share takes off."""
-    return round(steps * closing_ratio)
+def closed_steps(
+    account: AccountProtocol,
+    symbol: Symbol,
+    held: StepCount,
+    close: ClosePositionAction,
+    entry_price: float | None,
+) -> StepCount:
+    """Return how many of the held steps the close takes off, as it sends them.
+
+    The close sends what the account's venue makes of its share: the share cut
+    down to the venue's quantity step, or the whole position when the
+    remainder would be worth less than the minimum order value. A share under
+    one quantity step, or on a symbol the venue lists no contract for, takes
+    none off, since the close then sends nothing.
+
+    Args:
+        account: The account the close is booked on, which holds the venue's
+            trading rules of the symbol.
+        symbol: The symbol the position is held on.
+        held: The steps the position holds when the close runs.
+        close: The close booked.
+        entry_price: The position's average entry price, which measures the
+            remainder of a close at market; a resting close measures it at
+            its own limit price. None leaves the remainder of a close at
+            market unmeasured.
+    """
+    if held == 0:
+        return 0
+    price = entry_price if close.limit_price is None else close.limit_price
+    try:
+        sent = account._closing_quantity(
+            symbol, to_quantity(held), close.closing_ratio, price
+        )
+    except ExchangeRecoverableError as refusal:
+        logger.debug("%s", refusal)
+        return 0
+    return to_step_count(sent)
+
+
+def profile_of(order: BaseExchangeAction) -> str:
+    """Name the profile an order belongs to, for a log line."""
+    return f"profile {order.tag}" if order.tag else "no profile"
 
 
 def is_immediate(order: BatchableOrderAction) -> bool:
     """Whether the order is sent at once: a market order waiting on no trigger."""
     return isinstance(order, FuturesMarketOrderAction) and order.trigger_price is None
+
+
+def is_protected(order: BatchableOrderAction) -> bool:
+    """Whether the order carries a stop-loss or a take-profit."""
+    return order.stop_loss is not None or order.take_profit is not None
 
 
 def is_sent_at_once(booked: BatchableOrderAction | ClosePositionAction) -> bool:

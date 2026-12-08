@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import random
 import re
 import stat
 import subprocess
@@ -19,6 +20,7 @@ import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
+from hypothesis import settings
 from typer.testing import CliRunner
 
 from robottraderslab import Symbol, TimeFrame
@@ -61,12 +63,64 @@ Path(os.environ["FAKE_UV_CALL"]).write_text(
 sys.stderr.write(os.environ["FAKE_UV_STDERR"])
 sys.exit(int(os.environ["FAKE_UV_EXIT"]))
 """
+_HYPOTHESIS_PROFILE_VARIABLE = "HYPOTHESIS_PROFILE"
+_CI_PROFILE = "ci"
+_WIDE_PROFILE = "wide"
+_SEED_BITS = 32
+
+settings.register_profile(
+    _CI_PROFILE, max_examples=600, derandomize=True, deadline=None, database=None
+)
+settings.register_profile(
+    _WIDE_PROFILE, max_examples=3000, derandomize=False, deadline=None, database=None
+)
+settings.load_profile(os.environ.get(_HYPOTHESIS_PROFILE_VARIABLE, _CI_PROFILE))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Under the wide Hypothesis profile, draw the seed of the run when none is given, so the summary can print it.
+
+    This conftest loads before Hypothesis's own `pytest_configure` reads the
+    seed whenever pytest is pointed at `robottraderslab/tests` or anything
+    under it.
+    """
+    if (
+        settings.get_current_profile_name() == _WIDE_PROFILE
+        and config.option.hypothesis_seed is None
+    ):
+        config.option.hypothesis_seed = str(random.getrandbits(_SEED_BITS))
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """Under the wide Hypothesis profile, print the seed the run drew its examples from."""
+    if settings.get_current_profile_name() == _WIDE_PROFILE:
+        terminalreporter.write_line(
+            f"hypothesis profile {_WIDE_PROFILE}, seed "
+            f"{terminalreporter.config.option.hypothesis_seed}"
+        )
 
 
 @pytest.fixture(autouse=True)
 def _restore_process_identity() -> Iterator[None]:
     yield
     name_process("", _UNNAMED_PROCESS_LAUNCH)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_reports_kept_in_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test with no report a folderless bot kept in the process."""
+    monkeypatch.setattr("robottraderslab.live.reported_outside._KEPT_IN_PROCESS", {})
+
+
+@pytest.fixture
+def closed_root_handlers() -> Iterator[None]:
+    """Close the handlers a test left on the root logger once it ends."""
+    yield
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        handler.close()
+        root.removeHandler(handler)
 
 
 @pytest.fixture

@@ -179,6 +179,7 @@ def test_a_configuration_that_is_not_toml_is_logged(tmp_path, caplog):
         refuse_shared_account([broken])
 
     assert str(broken) in caplog.text
+    assert "; correct its TOML" in caplog.text
 
 
 def test_a_name_that_is_not_a_string_is_accepted(tmp_path):
@@ -439,6 +440,7 @@ def test_an_edited_file_that_is_not_toml_is_left_to_its_bot_and_logged_at_debug(
 
     assert edit_refusals == {}
     assert f"Cannot read {bot_with_working_copy} to compare" in caplog.text
+    assert "; correct its TOML" in caplog.text
 
 
 def test_a_file_that_is_gone_beside_a_working_copy_is_not_an_edit(

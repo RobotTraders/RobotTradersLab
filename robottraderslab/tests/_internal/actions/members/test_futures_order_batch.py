@@ -241,6 +241,21 @@ class TestBatchAction:
             "of BTC/USDT:USDT is under one quantity step"
         )
 
+    async def test_a_denied_reduce_only_order_is_an_error(self, caplog):
+        denied = FuturesMarketOrderAction(
+            exchange=self.exchange,
+            symbol=BTC_USDT,
+            side=OrderSide.SELL,
+            quantity=0.4,
+            reduce_only=True,
+            denial="Order quantity 0.4 of BTC/USDT:USDT is under one quantity step",
+        )
+
+        await self.account.place_orders([denied]).execute()
+
+        (record,) = caplog.records
+        assert record.levelno == logging.ERROR
+
     async def test_an_exit_reaches_the_venue_marked_as_one(self):
         exit_order = _a_market_exit(self.exchange)
         self.exchange.place_orders = AsyncMock(
@@ -249,6 +264,24 @@ class TestBatchAction:
         )
 
         await self.account.place_orders([exit_order, self.limit_order]).execute()
+
+        (requests,) = self.exchange.place_orders.await_args.args
+        assert [request.is_exit for request in requests] == [True, False]
+
+    async def test_a_reduce_only_order_reaches_the_venue_marked_as_an_exit(self):
+        reduce_only_order = FuturesMarketOrderAction(
+            exchange=self.exchange,
+            symbol=BTC_USDT,
+            side=OrderSide.SELL,
+            quantity=0.4,
+            reduce_only=True,
+        )
+        self.exchange.place_orders = AsyncMock(
+            spec=FuturesExchangeProtocol.place_orders,
+            return_value=[PlacedOrder(order_id="1"), PlacedOrder(order_id="2")],
+        )
+
+        await self.account.place_orders([reduce_only_order, self.limit_order]).execute()
 
         (requests,) = self.exchange.place_orders.await_args.args
         assert [request.is_exit for request in requests] == [True, False]
@@ -713,6 +746,30 @@ class TestBaseModifyOrders:
         (outcome,) = modify_result.orders
         assert outcome.placed_order.order_id == "market"
         self.venue.place_limit_order.assert_not_awaited()
+
+    async def test_a_reduce_only_target_no_longer_resting_is_an_error(self, caplog):
+        reduce_only_order = FuturesLimitOrderAction(
+            exchange=Mock(spec=FuturesExchangeProtocol),
+            symbol=BTC_USDT,
+            side=OrderSide.SELL,
+            quantity=1.0,
+            price=50000.0,
+            reduce_only=True,
+        )
+        account = FuturesAccount(self.venue, name="test")
+        gone = account.modify_orders(
+            [OrderModification(order_id="gone", order=reduce_only_order)]
+        )
+
+        with caplog.at_level(logging.INFO):
+            modify_result = await gone.execute()
+
+        assert modify_result.orders == ()
+        (record,) = caplog.records
+        assert record.levelno == logging.ERROR
+        assert record.getMessage().endswith(
+            "skipping its modification; the position may be left without its exit"
+        )
 
     async def test_replacement_rejected_by_the_venue(self):
         self.venue.place_limit_order.side_effect = ExchangeRecoverableError("margin")

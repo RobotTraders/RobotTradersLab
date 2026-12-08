@@ -453,3 +453,24 @@ def test_declares_in_place_modification_of_resting_orders():
 
 def test_declares_trigger_fills_labelled():
     assert SimulatedFuturesExchange.capabilities.labels_trigger_fills
+
+
+def test_declares_margin_held_by_a_resting_limit_order():
+    assert SimulatedFuturesExchange.capabilities.reserves_margin_on_resting_limit_orders
+
+
+async def test_a_resting_limit_entry_holds_its_margin_until_cancelled(
+    sim, btc_usdt_perp
+):
+    before = await sim.exchange.get_balances([btc_usdt_perp])
+    placed = await sim.exchange.place_limit_order(
+        symbol=btc_usdt_perp, side=OrderSide.BUY, quantity=2.0, price=90.0
+    )
+    resting = await sim.exchange.get_balances([btc_usdt_perp])
+    await sim.exchange.cancel_order_by_id(btc_usdt_perp, placed.order_id)
+
+    cancelled = await sim.exchange.get_balances([btc_usdt_perp])
+
+    assert before["USDT"].available == pytest.approx(10_000.0)
+    assert resting["USDT"].available == pytest.approx(10_000.0 - 2.0 * 90.0)
+    assert cancelled["USDT"].available == pytest.approx(10_000.0)

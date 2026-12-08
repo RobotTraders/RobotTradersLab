@@ -53,7 +53,7 @@ A release carrying **Upgrade** is applied by its steps. A release without it is 
 
 ## 2. The project
 
-Find what the project holds: every `bot.toml` under `workspace/` (each folder holding one is a bot), the `grid-search.toml` beside any of them, `workspace/registry.toml`, and the scripts and notes in the project. `secrets.toml` is never read aloud or copied anywhere.
+Find what the project holds: every `bot.toml` under `workspace/` (each folder holding one is a bot), the `grid-search.toml` beside any of them, `workspace/registry.toml`, and the scripts and notes in the project. The secrets file is the user's alone, as the project instructions state: never open, read, edit or print `workspace/secrets.toml`, and never ask for a key in the chat.
 
 Match each Before and After step to what it touches here. A bot is live when the registry lists it or when the user says so.
 
@@ -69,7 +69,7 @@ Show the plan before anything runs. It opens on one sentence naming the versions
 
 1. Each Before step that applies here, with the bots it touches. A flatten names the bot, says it closes the bot's positions on the real account, and says it runs only on the user's yes for that bot.
 2. "I'll upgrade" the packages: all of them, or the engine alone when the user asked for that.
-3. When the notes carry the `rtlab init` rerun: "I'll refresh the AI instructions in `.claude/`" (or `agents/`), with the reason, that the release changes them, and that the user's own `CLAUDE.md` stays as it is.
+3. When the notes carry the `rtlab init` rerun: "I'll refresh the AI instructions in `.claude/`" (or `agents/`), with the reason, that the release changes them, and that the user's own `CLAUDE.md` stays as it is. For `.claude/` it adds that the rerun also makes sure the user's `.claude/settings.json` denies reading `secrets.toml`, adding the rule `Read(secrets.toml)` to `permissions.deny` and keeping the rest of the file.
 4. Each other After step that applies here, naming the files it changes.
 5. The Check, as what it proves: "to check" the bots work.
 
@@ -125,7 +125,8 @@ This upgrade takes robottraderslab from 0.7.1 to 0.9.0. Here is what I'll do:
 
 2. I'll refresh the AI instructions in .claude/, since these releases change
    AGENTS.md and the rtlab-implementing-strategies skill. Your own CLAUDE.md
-   stays as it is.
+   stays as it is, and your .claude/settings.json gets the rule that denies
+   reading secrets.toml, with the rest of the file kept.
 
 3. I'll move workspace/envelope-demo.toml and workspace/btc-test.toml into
    their own folders as bot.toml, and update registry.toml to match.
@@ -152,7 +153,7 @@ Run on the user's yes, in this order:
 
 1. Each Before step that flattens a bot runs only on a yes for that bot.
 2. The upgrade command, then `uv run rtlab --version` to confirm the engine's new version.
-3. The `rtlab init` rerun, once for each kind the project holds: `uv run rtlab init claude` when it holds `.claude/rules/robottraderslab.md`, `uv run rtlab init agents` when it holds `agents/AGENTS.md`, both when it holds both. It replaces this skill with the new version's copy. A file the command refuses is a copy the user edited: show its message and run it again with `--force` only on the user's yes.
+3. The `rtlab init` rerun, once for each kind the project holds: `uv run rtlab init claude` when it holds `.claude/rules/robottraderslab.md`, `uv run rtlab init agents` when it holds `agents/AGENTS.md`, both when it holds both. It replaces this skill with the new version's copy. A file the command refuses is a copy the user edited: show its message and run it again with `--force` only on the user's yes. A refusal naming `.claude/settings.json` concerns the user's own settings file and comes after the copies are written: show its message, have the user fix the file, and run the command again; `--force` does not change it.
 4. The other After steps, as the plan listed them.
 5. The Check commands. A failing one is named with its output and fixed with the user before going on.
 

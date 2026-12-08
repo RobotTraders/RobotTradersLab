@@ -58,28 +58,24 @@ async def assemble_all_ohlcvs_from_requirements(
     return _assembled(frames, symbol_timeframes)
 
 
-def dropped_pair_report(
+def dropped_pair_sentence(
     symbol: Symbol, timeframe: TimeFrame, outcome: BaseException
-) -> tuple[int, str]:
-    """The level and the sentence a cycle logs for a dropped pair.
+) -> str:
+    """The sentence a cycle logs at ERROR for a dropped pair.
 
-    WARNING when the venue does not list the symbol, since the listing is the
-    venue's fact, else ERROR.
+    A symbol the venue does not list is worded as its profiles sitting out the
+    cycle.
     """
     if isinstance(outcome, SymbolNotListedError):
-        return (
-            logging.WARNING,
-            f"{symbol}@{timeframe}: its profiles sit out this cycle: {outcome}",
-        )
-    return logging.ERROR, f"{symbol}@{timeframe}: skipping this cycle: {outcome}"
+        return f"{symbol}@{timeframe}: its profiles sit out this cycle: {outcome}"
+    return f"{symbol}@{timeframe}: skipping this cycle: {outcome}"
 
 
 def log_dropped_pair(
     symbol: Symbol, timeframe: TimeFrame, outcome: BaseException
 ) -> None:
-    """Log a dropped pair at the level and in the words of its report."""
-    level, sentence = dropped_pair_report(symbol, timeframe, outcome)
-    logger.log(level, sentence)
+    """Log a dropped pair at ERROR, the profiles reading it sitting out the cycle."""
+    logger.error(dropped_pair_sentence(symbol, timeframe, outcome))
 
 
 async def assemble_available_ohlcvs_from_requirements(
@@ -95,9 +91,7 @@ async def assemble_available_ohlcvs_from_requirements(
     Every pair is fetched concurrently and retried on transient errors. A
     pair that still cannot be fetched is dropped from this assembly and
     handed to ``on_dropped``, so one symbol's data failure never blocks the
-    others. By default a dropped pair is reported at ERROR, and at WARNING
-    when the venue does not list its symbol, since the listing is the
-    venue's fact.
+    others. By default a dropped pair is reported at ERROR.
 
     Args:
         requirements: Requirements collected from strategy.setup().

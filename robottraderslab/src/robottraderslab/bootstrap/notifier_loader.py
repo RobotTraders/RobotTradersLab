@@ -1,5 +1,6 @@
 import inspect
 import logging
+from collections.abc import Callable, Iterator
 from enum import StrEnum
 from typing import Any
 
@@ -58,27 +59,6 @@ def load_notifiers(
     return on_fill, on_placement
 
 
-def _subscribe(
-    plugin_name: str,
-    occasions: dict[str, dict[str, Any]],
-    secrets: SecretsByName,
-    on_fill: list[OnOrderFilled],
-    on_placement: list[OnOrderPlaced],
-) -> None:
-    for occasion_name, config in resolve_secret_references(occasions, secrets).items():
-        occasion = _validated_occasion(plugin_name, occasion_name)
-        if occasion is _Occasion.LOG:
-            continue
-        notifier = load_class(plugin_name, _NOTIFIER_ENTRY_POINT_GROUP)(
-            **reveal_secrets(config)
-        )
-        if occasion is _Occasion.FILLS:
-            on_fill.append(notifier)
-        else:
-            on_placement.append(_placement_subscriber(plugin_name, notifier))
-        logger.debug("Loaded `%s` notifier for `%s`", plugin_name, occasion.value)
-
-
 def load_log_handlers(
     notifier_configs: _NotifierConfigs,
     secrets_by_name: SecretsByName,
@@ -90,7 +70,10 @@ def load_log_handlers(
 
     The handlers this returns are what configures logging, so nothing here can
     be logged yet; `report_unavailable_notifiers` states the absences once
-    logging can carry them.
+    logging can carry them. A handler is built when `logging.config.dictConfig`
+    reads the returned mapping; one that cannot be built is replaced there by
+    a handler that discards every record, and its reason joins the second
+    mapping then, so that mapping is read once logging is configured.
 
     Args:
         notifier_configs: The same plugin-to-occasion-tables mapping
@@ -108,7 +91,7 @@ def load_log_handlers(
     unavailable: UnavailableNotifiers = {}
     for plugin_name, occasions in notifier_configs.items():
         try:
-            handler = _log_handler(plugin_name, occasions, secrets_by_name)
+            handler = _log_handler(plugin_name, occasions, secrets_by_name, unavailable)
         except (Exception, ExchangeCriticalError, BotCriticalError) as e:
             unavailable[plugin_name] = str(e)
             continue
@@ -118,20 +101,90 @@ def load_log_handlers(
 
 
 def report_unavailable_notifiers(unavailable: UnavailableNotifiers) -> None:
+    """Log at ERROR each notifier left out of the run, with its reason.
+
+    Args:
+        unavailable: Why each absent notifier is absent, keyed by plugin name,
+            as `load_log_handlers` returns it; read once logging is configured.
+    """
     for plugin_name, failure in unavailable.items():
         logger.error("Running without the `%s` notifier: %s", plugin_name, failure)
 
 
-def _log_handler(
-    plugin_name: str, occasions: dict[str, dict[str, Any]], secrets: SecretsByName
-) -> dict[str, Any] | None:
-    for occasion_name, config in resolve_secret_references(occasions, secrets).items():
-        if _validated_occasion(plugin_name, occasion_name) is not _Occasion.LOG:
+def _subscribe(
+    plugin_name: str,
+    occasions: dict[str, dict[str, Any]],
+    secrets: SecretsByName,
+    on_fill: list[OnOrderFilled],
+    on_placement: list[OnOrderPlaced],
+) -> None:
+    for occasion, config in _occasion_configs(plugin_name, occasions, secrets):
+        if occasion is _Occasion.LOG:
             continue
+        notifier = load_class(plugin_name, _NOTIFIER_ENTRY_POINT_GROUP)(
+            **reveal_secrets(config)
+        )
+        if occasion is _Occasion.FILLS:
+            on_fill.append(notifier)
+        else:
+            on_placement.append(_placement_subscriber(plugin_name, notifier))
+        logger.debug("Loaded `%s` notifier for `%s`", plugin_name, occasion.value)
+
+
+def _log_handler(
+    plugin_name: str,
+    occasions: dict[str, dict[str, Any]],
+    secrets: SecretsByName,
+    unavailable: UnavailableNotifiers,
+) -> dict[str, Any] | None:
+    for occasion, config in _occasion_configs(plugin_name, occasions, secrets):
+        if occasion is not _Occasion.LOG:
+            continue
+        settings = reveal_secrets(config)
+        _require_readable_level(plugin_name, settings)
         handler_factory = load_class(plugin_name, _LOGGING_HANDLER_ENTRY_POINT_GROUP)
         logger.debug("Loaded `%s` log handler", plugin_name)
-        return {"()": handler_factory, **reveal_secrets(config)}
+        return {
+            "()": _guarded(plugin_name, handler_factory, unavailable),
+            **settings,
+        }
     return None
+
+
+def _guarded(
+    plugin_name: str,
+    handler_factory: Callable[..., logging.Handler],
+    unavailable: UnavailableNotifiers,
+) -> Callable[..., logging.Handler]:
+    def build(**settings: Any) -> logging.Handler:
+        try:
+            return handler_factory(**settings)
+        except (Exception, ExchangeCriticalError, BotCriticalError) as e:
+            logger.debug("`%s` log handler cannot be built", plugin_name, exc_info=True)
+            unavailable[plugin_name] = str(e)
+            return logging.NullHandler()
+
+    return build
+
+
+def _require_readable_level(plugin_name: str, settings: dict[str, Any]) -> None:
+    if "level" not in settings:
+        return
+    level = settings["level"]
+    level_names = logging.getLevelNamesMapping()
+    if isinstance(level, int) or (isinstance(level, str) and level in level_names):
+        return
+    raise ValueError(
+        f"`{plugin_name}` declares log level `{level}`; "
+        f"expected one of: {', '.join(level_names)}"
+    )
+
+
+def _occasion_configs(
+    plugin_name: str, occasions: dict[str, dict[str, Any]], secrets: SecretsByName
+) -> Iterator[tuple[_Occasion, dict[str, Any]]]:
+    for occasion_name, config in resolve_secret_references(occasions, secrets).items():
+        yield _validated_occasion(plugin_name, occasion_name), config
 
 
 def _validated_occasion(plugin_name: str, occasion_name: str) -> _Occasion:

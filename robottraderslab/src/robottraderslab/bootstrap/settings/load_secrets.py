@@ -1,5 +1,6 @@
 import logging
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,10 @@ def load_secrets(secrets_file: str | Path | None) -> SecretsByName:
 
     secrets_path = Path(secrets_file)
     if not secrets_path.exists():
-        logger.warning(f"Secrets file {secrets_file} not found.")
+        logger.error(
+            f"Secrets file {secrets_file} not found; "
+            "correct `secrets_file` or create that file"
+        )
         return {}
 
     with open(secrets_path, "rb") as f:
@@ -38,26 +42,7 @@ def load_secrets(secrets_file: str | Path | None) -> SecretsByName:
         logger.debug("No secrets declared in `%s`", secrets_file)
         return {}
 
-    secrets_by_name: dict[str, dict] = {}
-    for secret in raw_secrets["secrets"]:
-        name = secret.get("name")
-        if not name:
-            raise BotCriticalError(
-                "Secret without a name found (missing or empty). "
-                "Please ensure all secrets have a unique `name` field."
-            )
-        secret_copy = {
-            key: SecretStr(value)
-            if isinstance(value, str) and key != _EXCHANGE_KEY
-            else value
-            for key, value in secret.items()
-            if key != "name"
-        }
-        if secrets_by_name.setdefault(name, secret_copy) is not secret_copy:
-            raise BotCriticalError(
-                f"Duplicate secret name found: `{name}`. "
-                "Please ensure all secrets have a unique `name` field."
-            )
+    secrets_by_name = _named_secrets(raw_secrets["secrets"])
 
     logger.debug("Secrets declared: %s", sorted(secrets_by_name))
 
@@ -95,6 +80,30 @@ def resolve_secret_references(
         name: _merge_referenced_secret(name, config, secrets_by_name)
         for name, config in configs.items()
     }
+
+
+def _named_secrets(secret_entries: Iterable[dict[str, Any]]) -> SecretsByName:
+    secrets_by_name: SecretsByName = {}
+    for secret in secret_entries:
+        name = secret.get("name")
+        if not name:
+            raise BotCriticalError(
+                "Secret without a name found (missing or empty). "
+                "Please ensure all secrets have a unique `name` field."
+            )
+        secret_copy = {
+            key: SecretStr(value)
+            if isinstance(value, str) and key != _EXCHANGE_KEY
+            else value
+            for key, value in secret.items()
+            if key != "name"
+        }
+        if secrets_by_name.setdefault(name, secret_copy) is not secret_copy:
+            raise BotCriticalError(
+                f"Duplicate secret name found: `{name}`. "
+                "Please ensure all secrets have a unique `name` field."
+            )
+    return secrets_by_name
 
 
 def _merge_referenced_secret(

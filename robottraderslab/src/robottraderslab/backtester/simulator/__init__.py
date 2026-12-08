@@ -17,6 +17,7 @@ from .order_models import (
     MarketOrder,
     StopLossOrder,
     TakeProfitOrder,
+    fill_kind,
     reported_reason,
 )
 from .simulated_position import SimulatedPosition
@@ -64,5 +65,6 @@ __all__ = [
     "TakeProfitOrder",
     "create_simulator",
     "fee_model_for",
+    "fill_kind",
     "reported_reason",
 ]

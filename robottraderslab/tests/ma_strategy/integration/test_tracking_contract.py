@@ -549,9 +549,7 @@ def _recount(
                     executions_declared=True,
                 )
             }
-        ),
-        candle.timestamp,
-        candle.timestamp,
+        )
     )
     return _tracked_by_tag(recount, profiles)
 
@@ -571,6 +569,4 @@ def _refresh_as_the_next_cycle_would(
     snapshots = asyncio.run(
         fetch_account_snapshots(venue_reads, executions_since=run_start)
     )
-    strategy._position_tracker.refresh(
-        snapshots.of(strategy.account), run_start, datetime.now(timezone.utc)
-    )
+    strategy._position_tracker.refresh(snapshots.of(strategy.account))

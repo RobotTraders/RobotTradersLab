@@ -38,6 +38,7 @@ _BOT_KEY = "bot"
 _CONFIG_KEY = "config"
 _EXCHANGES_KEY = "exchanges"
 _NOTIFIER_KEY = "notifier"
+_SECTION_EXAMPLES = {_EXCHANGES_KEY: "bitget", _NOTIFIER_KEY: "discord"}
 _CADENCE_SECONDS = 60
 _CLOCK_FORMAT = "%H:%M UTC"
 
@@ -98,7 +99,9 @@ def run_scheduler(registry_file: str | Path) -> int:
         BotCriticalError: If the registry cannot be read or parsed, names a
             file where a bot's folder belongs, or two of its bots run
             documents, working copies or `bot.toml` files, that name one
-            account and share a bot identity or a symbol.
+            account and share a bot identity or a symbol, or holds a scalar
+            where `[exchanges]` or `[notifier]`, or an entry under either,
+            expects a table.
     """
     registry_path = Path(registry_file)
     registry = read_registry(registry_path)
@@ -134,10 +137,11 @@ def read_registry(registry_file: Path) -> dict[str, Any]:
 
     Raises:
         BotCriticalError: If the file is missing, unreadable or not
-            valid TOML.
+            valid TOML, or holds a scalar where `[exchanges]` or `[notifier]`,
+            or an entry under either, expects a table.
     """
     try:
-        return tomllib.loads(registry_file.read_text())
+        registry = tomllib.loads(registry_file.read_text())
     except FileNotFoundError as e:
         raise BotCriticalError(f"there is no registry file at `{registry_file}`") from e
     except OSError as e:
@@ -148,6 +152,8 @@ def read_registry(registry_file: Path) -> dict[str, Any]:
         raise BotCriticalError(
             f"the registry at `{registry_file}` is not valid TOML: {e}"
         ) from e
+    _refuse_scalar_tables(registry, registry_file)
+    return registry
 
 
 def notifier_occasions(
@@ -168,6 +174,62 @@ def notifier_occasions(
     }
 
 
+def export_shared_settings(parsed_registry: dict[str, Any]) -> None:
+    """Write the registry's shared settings into the scheduler's own environment.
+
+    The exchange settings and the scalars under `[notifier.<plugin>]` become
+    environment variables of this process, which every bot it launches
+    inherits and which its own notifiers read when their plugin loads.
+
+    Args:
+        parsed_registry: A registry as `read_registry` returns it.
+    """
+    os.environ.update(_shared_settings(parsed_registry))
+
+
+def _refuse_scalar_tables(registry: dict[str, Any], registry_file: Path) -> None:
+    for section, example in _SECTION_EXAMPLES.items():
+        tables = registry.get(section, {})
+        if not isinstance(tables, dict):
+            raise BotCriticalError(
+                f"`{section}` in the registry at `{registry_file}` must be a "
+                f"table of tables, such as `[{section}.{example}]`"
+            )
+        for name, entry in tables.items():
+            if not isinstance(entry, dict):
+                raise BotCriticalError(
+                    f"`{section}.{name}` in the registry at `{registry_file}` "
+                    f"must be a table of settings, such as `[{section}.{name}]`"
+                )
+
+
+def _shared_settings(raw: dict[str, Any]) -> dict[str, str]:
+    """Name the settings that reach every launched bot as environment variables.
+
+    An exchange budget enforced per address covers every bot on the machine at
+    once, so they stay within it only while they all pace to the same figure.
+    A notifier plugin's setting is named once for the whole machine, as a
+    scalar under `[notifier.<plugin>]`.
+    """
+    settings: dict[str, str] = {}
+    for exchange, exchange_table in raw.get(_EXCHANGES_KEY, {}).items():
+        settings.update(_variables(exchange, exchange_table))
+    for plugin, plugin_table in raw.get(_NOTIFIER_KEY, {}).items():
+        scalars = {
+            setting: value
+            for setting, value in plugin_table.items()
+            if not isinstance(value, dict)
+        }
+        settings.update(_variables(plugin, scalars))
+    return settings
+
+
+def _variables(prefix: str, settings: dict[str, Any]) -> dict[str, str]:
+    return {
+        f"{prefix}_{setting}".upper(): str(value) for setting, value in settings.items()
+    }
+
+
 def _load_registered_bots(
     raw: dict[str, Any], registry_file: Path
 ) -> list[_RegisteredBot]:
@@ -177,7 +239,11 @@ def _load_registered_bots(
         folder_value = entry.get(_CONFIG_KEY)
         if not folder_value:
             logger.error(
-                "Registry entry %s has no `%s`, skipping it", position, _CONFIG_KEY
+                "Registry entry %s has no `%s`, skipping it; "
+                'add `%s = "<bot folder>"` to that entry',
+                position,
+                _CONFIG_KEY,
+                _CONFIG_KEY,
             )
             continue
         folder = base_dir / folder_value
@@ -185,7 +251,13 @@ def _load_registered_bots(
         if refusal is not None and names_a_file(folder):
             raise BotCriticalError(refusal)
         if refusal is not None and not holds_usable_copy(expected_bot_file(folder)):
-            logger.error("%s%s, skipping it", refusal, _copy_note_of(folder))
+            logger.error(
+                "%s%s, skipping it; restore `bot.toml` or correct the entry's "
+                "`%s` in the registry",
+                refusal,
+                _copy_note_of(folder),
+                _CONFIG_KEY,
+            )
             continue
         bots.append(
             _RegisteredBot(expected_bot_file(folder), entry.get("timeframes", []))
@@ -233,7 +305,7 @@ def _launch_due_bots(
     launchable = [bot for bot in due if not _is_paused(memory, bot.config, now)]
     if not launchable:
         return 0
-    os.environ.update(_shared_settings(registry))
+    export_shared_settings(registry)
     os.environ.pop(EDIT_REFUSED_VARIABLE, None)
     return run_async(_launch_bots(launchable, memory, now))
 
@@ -242,28 +314,6 @@ def _is_due(bot: _RegisteredBot, now: datetime) -> bool:
     if not bot.timeframes:
         return True
     return any(candle_closes_at(timeframe, now) for timeframe in bot.timeframes)
-
-
-def _shared_settings(raw: dict[str, Any]) -> dict[str, str]:
-    """Name the settings that reach every launched bot as environment variables.
-
-    An exchange budget enforced per address covers every bot on the machine at
-    once, so they stay within it only while they all pace to the same figure.
-    A notifier plugin's setting is named once for the whole machine, as a
-    scalar under `[notifier.<plugin>]`.
-    """
-    exchange_settings = {
-        f"{exchange}_{setting}".upper(): str(value)
-        for exchange, settings in raw.get(_EXCHANGES_KEY, {}).items()
-        for setting, value in settings.items()
-    }
-    notifier_settings = {
-        f"{plugin}_{setting}".upper(): str(value)
-        for plugin, entries in raw.get(_NOTIFIER_KEY, {}).items()
-        for setting, value in entries.items()
-        if not isinstance(value, dict)
-    }
-    return {**exchange_settings, **notifier_settings}
 
 
 async def _launch_bots(
@@ -360,7 +410,7 @@ def _report_failed_launch(name: str, launch: BotLaunch, stderr: bytes) -> None:
     if launch.exit_code == EX_TEMPFAIL:
         logger.warning("%s exited %s, retrying every run", name, launch.exit_code)
         return
-    logger.error(
+    logger.critical(
         "%s exited %s, paused, next attempt at %s%s",
         name,
         launch.exit_code,

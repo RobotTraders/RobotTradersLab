@@ -20,6 +20,7 @@ from robottraderslab.exceptions import (
 )
 from robottraderslab.exchanges import FuturesCapabilities, FuturesExchangeProtocol
 from robottraderslab.futures import FuturesAccount
+from robottraderslab.live.reported_outside import reports_kept_in_process
 from robottraderslab.live.runners import _load_account, run_livebot
 from robottraderslab.strategies import (
     Profile,
@@ -82,6 +83,9 @@ def test_notifiers_passed_to_livebot(
         exit_only_symbols=frozenset(),
         dry_run=False,
         clock=ANY,
+        memory_file=None,
+        reported_file=None,
+        kept_reports=reports_kept_in_process(bot_config.name),
     )
 
 
@@ -117,6 +121,9 @@ def test_retry_and_cleanup_settings_forwarded_to_livebot(
         exit_only_symbols=frozenset(),
         dry_run=False,
         clock=ANY,
+        memory_file=None,
+        reported_file=None,
+        kept_reports=reports_kept_in_process(bot_config.name),
     )
 
 
@@ -219,7 +226,7 @@ async def test_load_account_stops_when_the_venue_keeps_rejecting(
 ):
     mock_load.side_effect = ExchangeRecoverableError("Bitget msg: 40015")
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.WARNING):
         with pytest.raises(ExchangeRecoverableError, match="40015"):
             await _load_account(
                 {}, {}, NO_ORDER_OVERRIDES, max_attempts=3, base_delay=1.0
@@ -227,6 +234,7 @@ async def test_load_account_stops_when_the_venue_keeps_rejecting(
 
     assert mock_load.call_count == 3
     assert "Cannot initialize account" in caplog.records[-1].getMessage()
+    assert caplog.records[-1].levelno == logging.WARNING
 
 
 @patch("asyncio.sleep", new_callable=AsyncMock)
@@ -331,8 +339,13 @@ def test_a_configuration_naming_an_unlisted_symbol_starts_the_bot(
     exchange.place_market_order.assert_awaited_once()
     assert exchange.place_market_order.await_args.kwargs["symbol"] == BTC
     assert [
-        record for record in caplog.records if record.levelno >= logging.ERROR
-    ] == []
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+    ] == [
+        "TAO/USDT:USDT@1m: its profiles sit out this cycle: "
+        "TAO/USDT:USDT has no usable contract."
+    ]
 
 
 @pytest.fixture

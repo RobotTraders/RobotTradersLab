@@ -117,6 +117,103 @@ def test_a_log_occasion_secret_the_file_lacks_leaves_the_notifier_out(
     assert "absent" in logged(bot_folder, "ERROR")[0]
 
 
+def test_a_log_handler_given_a_key_it_does_not_take_leaves_the_notifier_out(
+    bot_folder, venue, make_registered_adapter
+):
+    def make_handler(channel: str) -> logging.Handler:
+        return logging.NullHandler()
+
+    make_registered_adapter(make_handler, "recorder", group=LOGGING_HANDLER_GROUP)
+    save_bot(
+        bot_folder,
+        *TWO,
+        tail='[live.notifier.recorder.log]\nchannel = "ops"\ncolour = "x"\n',
+    )
+
+    exit_code = cycle(bot_folder)
+
+    assert exit_code == 0
+    assert entry_symbols(venue) == {str(BTC), str(ETH)}
+    assert "Running without the `recorder` notifier" in logged(bot_folder, "ERROR")[0]
+    assert "colour" in logged(bot_folder, "ERROR")[0]
+
+
+def test_a_log_handler_whose_constructor_refuses_a_value_leaves_the_notifier_out(
+    bot_folder, venue, make_registered_adapter
+):
+    def make_handler(channel: str) -> logging.Handler:
+        raise ValueError(f"`{channel}` is not a channel the handler can post to")
+
+    make_registered_adapter(make_handler, "recorder", group=LOGGING_HANDLER_GROUP)
+    save_bot(
+        bot_folder, *TWO, tail='[live.notifier.recorder.log]\nchannel = "nowhere"\n'
+    )
+
+    exit_code = cycle(bot_folder)
+
+    assert exit_code == 0
+    assert entry_symbols(venue) == {str(BTC), str(ETH)}
+    assert "Running without the `recorder` notifier" in logged(bot_folder, "ERROR")[0]
+    assert "`nowhere` is not a channel" in logged(bot_folder, "ERROR")[0]
+
+
+def test_a_log_level_the_logging_cannot_read_leaves_the_notifier_out(
+    bot_folder, venue, make_registered_adapter
+):
+    standing = logging.NullHandler()
+    make_registered_adapter(
+        lambda **settings: logging.NullHandler(),
+        "recorder",
+        group=LOGGING_HANDLER_GROUP,
+    )
+    make_registered_adapter(
+        lambda **settings: standing, "tracker", group=LOGGING_HANDLER_GROUP
+    )
+    save_bot(
+        bot_folder,
+        *TWO,
+        tail=(
+            '[live.notifier.recorder.log]\nlevel = "WARNNING"\n'
+            '[live.notifier.tracker.log]\nlevel = "WARNING"\n'
+        ),
+    )
+
+    exit_code = cycle(bot_folder)
+
+    assert exit_code == 0
+    assert entry_symbols(venue) == {str(BTC), str(ETH)}
+    assert "Running without the `recorder` notifier" in logged(bot_folder, "ERROR")[0]
+    assert "WARNNING" in logged(bot_folder, "ERROR")[0]
+    assert standing in logging.getLogger().handlers
+
+
+def test_a_log_handler_that_cannot_be_built_leaves_the_other_handlers_standing(
+    bot_folder, venue, make_registered_adapter
+):
+    standing = logging.NullHandler()
+
+    def refuse(**settings: str) -> logging.Handler:
+        raise ValueError("no channel to post to")
+
+    make_registered_adapter(refuse, "recorder", group=LOGGING_HANDLER_GROUP)
+    make_registered_adapter(
+        lambda **settings: standing, "tracker", group=LOGGING_HANDLER_GROUP
+    )
+    save_bot(
+        bot_folder,
+        *TWO,
+        tail="[live.notifier.recorder.log]\n[live.notifier.tracker.log]\n",
+    )
+
+    cycle(bot_folder)
+
+    assert standing in logging.getLogger().handlers
+    assert "`recorder`" in logged(bot_folder, "ERROR")[0]
+    assert all("`tracker`" not in line for line in logged(bot_folder, "ERROR"))
+    assert _console_handlers() == []
+    assert _retention_days() == DEFAULT_RETENTION_DAYS
+
+
 def test_a_config_already_trading_in_another_process(bot_folder, venue):
     save_bot(bot_folder, *TWO)
 

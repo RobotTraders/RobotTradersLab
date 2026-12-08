@@ -3,9 +3,11 @@ from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 
 from robottraderslab._internal import (
+    altered,
     booked_items,
     closed_steps,
     is_immediate,
+    is_protected,
     is_sent_at_once,
     rebuilt_actions,
     without_protections,
@@ -31,6 +33,7 @@ from robottraderslab_core.engine import (
     BRACKET_SUFFIXES,
     PROTECTION_KINDS,
     RESTING_ENTRY_KINDS,
+    AccountProtocol,
     AccountRequirement,
     ActionID,
     StepCount,
@@ -80,11 +83,16 @@ class CutOrder:
 
 @dataclass(frozen=True, slots=True)
 class ExitOnlyDecision:
-    """The actions are in booking order. An order cut or stripped of its
-    protections is a copy carrying the id of the order it stands for, and a
-    batch or a modification keeps only the members let through. A resting
-    order is cancelled when it could open, increase or flip the position and
-    is not kept.
+    """What exit-only mode lets through, cuts, drops and cancels on one symbol.
+
+    The actions are in booking order. A market order on the closing side
+    booked without reduce-only is a copy flagged reduce-only and carrying no
+    protections, at its booked quantity, since it is sized when it is sent
+    against the position the venue holds then. A copy carries the id of the
+    order it stands for, and so does a limit or trigger order cut or stripped
+    of its protections; a batch or a modification keeps only the members let
+    through. A resting order is cancelled when it could open, increase or flip
+    the position and is not kept.
     """
 
     actions: tuple[BaseExchangeAction, ...]
@@ -158,6 +166,7 @@ def restrict_account(
             snapshot.position(symbol),
             snapshot.open_orders(symbol),
             labels_resting_triggers=labels,
+            account=requirement.account,
         )
         _log(symbol, decision)
         actions = decision.actions
@@ -175,17 +184,38 @@ def restrict_symbol(
     open_orders: Sequence[OrderProtocol],
     *,
     labels_resting_triggers: bool,
+    account: AccountProtocol,
 ) -> ExitOnlyDecision:
-    """No order sent opens, increases or flips the venue's position, since each
-    is counted against what the position can still absorb. What remains of the
-    position is counted in this sequence: the market orders and closes, the
-    resting orders not cancelled, the limit and trigger orders booked.
+    """Judge the actions booked on an exit-only symbol against its position.
 
-    A close of a share of the position can close the whole of it, since the
-    venue rounds the share to its lot and closes the whole position when the
-    remainder would be worth less than its minimum order value. After such a
-    close the position absorbs nothing more, and the exposure counts as not
-    ended unless the orders booked ahead of it end it.
+    No order sent opens, increases or flips the venue's position. An order
+    booked reduce-only goes as booked, on either side. A market order booked
+    without reduce-only on the closing side goes whole, flagged reduce-only
+    and without its protections, and is sized when it is sent against the
+    position the venue holds then; one on the position's side, or on a symbol
+    holding no position, is dropped. A limit or trigger order booked without
+    reduce-only is cut to what the position can still absorb. What remains of
+    the position is counted in this sequence: the market orders and closes,
+    the resting orders not cancelled, the limit and trigger orders booked. The
+    count of the market orders and closes is a forecast made before anything
+    is sent, each market order on the closing side counting up to what
+    remains, save one booked without reduce-only after a close of a share,
+    which counts for nothing; it decides which resting orders are kept,
+    whether the exposure has ended and what the limit and trigger orders may
+    take.
+
+    A close counts off the position the quantity the account's venue makes of
+    it: the share cut down to the venue's quantity step, or the whole position
+    when the remainder would be worth less than the venue's minimum order
+    value, measured at the position's average entry price for a close at
+    market and at the close's limit price for a resting one; a share under one
+    quantity step takes nothing off. A close of a share can still have closed
+    the whole position, since it takes its share of the position the venue
+    holds when it runs, measured at that position's entry price, and both can
+    differ from the snapshot counted here, so after it no resting order is kept
+    and no limit or trigger order booked without reduce-only let through, and
+    the exposure counts as not ended unless the market orders and closes
+    counted take off the whole position counted.
 
     The resting orders concerned are the bot's own limit and trigger orders
     that are not flagged reduce-only, which can open, increase or flip the
@@ -206,11 +236,13 @@ def restrict_symbol(
             order id on a resting trigger. Without it, a trigger carries no id
             to tell it from another's, so every resting trigger counts as the
             bot's own.
+        account: The account the symbol is declared on, which holds the venue's
+            trading rules of the symbol.
 
     Returns:
         A call with the same arguments gives the same decision.
     """
-    ledger = _Ledger(symbol, position)
+    ledger = _Ledger(symbol, position, account)
     booked = [item for _, item in booked_items(actions) if item.symbol == symbol]
     ledger.settle_market_orders(booked)
     by_id = {order.order_id: order for order in open_orders}
@@ -231,8 +263,15 @@ def restrict_symbol(
 
 
 class _Ledger:
-    def __init__(self, symbol: Symbol, position: PositionSnapshot | None) -> None:
+    def __init__(
+        self,
+        symbol: Symbol,
+        position: PositionSnapshot | None,
+        account: AccountProtocol,
+    ) -> None:
         steps = position_steps(position)
+        self._account = account
+        self._entry_price = None if position is None else position.average_entry_price
         self._symbol = symbol
         self._flat = steps == 0
         self._closing_side: OrderSide | None = (
@@ -244,6 +283,10 @@ class _Ledger:
         self._replaced: dict[ActionID, BatchableOrderAction] = {}
         self._cut: list[CutOrder] = []
         self._dropped: list[BaseExchangeAction] = []
+
+    @property
+    def _room(self) -> StepCount:
+        return 0 if self._may_close_whole else self._remaining
 
     @property
     def closing_side(self) -> OrderSide | None:
@@ -260,10 +303,6 @@ class _Ledger:
     @property
     def symbol(self) -> Symbol:
         return self._symbol
-
-    @property
-    def _room(self) -> StepCount:
-        return 0 if self._may_close_whole else self._remaining
 
     def decision(
         self,
@@ -321,7 +360,9 @@ class _Ledger:
         return cancelled
 
     def _close(self, close: ClosePositionAction) -> None:
-        self._remaining -= closed_steps(self._remaining, close.closing_ratio)
+        self._remaining -= closed_steps(
+            self._account, self._symbol, self._remaining, close, self._entry_price
+        )
         if close.closing_ratio < _WHOLE_POSITION:
             self._may_close_whole = True
 
@@ -338,6 +379,12 @@ class _Ledger:
         room = self._room
         if order.reduce_only:
             if is_immediate(order) and reduces:
+                self._remaining -= min(steps, self._remaining)
+        elif reduces and is_immediate(order):
+            self._replaced[order.id] = altered(
+                without_protections(order), reduce_only=True
+            )
+            if not self._may_close_whole:
                 self._remaining -= min(steps, self._remaining)
         elif not reduces or room == 0:
             self.drop(order)
@@ -363,12 +410,8 @@ class _Ledger:
                 self._place(item)
 
     def _strip_protections(self, order: BatchableOrderAction) -> None:
-        if _is_protected(order):
+        if is_protected(order):
             self._replaced[order.id] = without_protections(order)
-
-
-def _is_protected(order: BatchableOrderAction) -> bool:
-    return order.stop_loss is not None or order.take_profit is not None
 
 
 def _judge_cancels(

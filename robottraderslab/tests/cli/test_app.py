@@ -136,22 +136,22 @@ BOUNDARY_REPORTS = [
     (
         ExchangeTransientError("the venue timed out"),
         "Venue error",
-        logging.ERROR,
+        logging.WARNING,
         EX_TEMPFAIL,
     ),
     (
         ProfileError("this profile cannot run"),
         "Profile error",
-        logging.ERROR,
+        logging.CRITICAL,
         EX_CONFIG,
     ),
     (
         ProfileConfigError("this configuration is refused"),
         "Profile error",
-        logging.ERROR,
+        logging.CRITICAL,
         EX_CONFIG,
     ),
-    (RuntimeError("unexpected failure"), "Fatal error", logging.ERROR, 1),
+    (RuntimeError("unexpected failure"), "Fatal error", logging.CRITICAL, 1),
 ]
 
 WORKSPACE_COMMANDS = [
@@ -277,6 +277,51 @@ def test_init_for_agents_refuses_an_edited_copy(kind, instructions, cli, project
         f"Edited since rtlab init wrote it: {project / instructions}" in refused.stderr
     )
     assert (project / instructions).read_text(encoding="utf-8") == "mine"
+
+
+def test_init_for_claude_refuses_settings_it_cannot_edit(cli, project):
+    settings = project / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text("{not json", encoding="utf-8")
+
+    refused = cli.invoke(app, ["init", "claude"])
+
+    assert refused.exit_code == 1
+    assert (
+        f"Error: {settings} is not valid JSON, so the deny rule Read(secrets.toml) "
+        "was not added; fix it, then rerun"
+    ) in refused.stderr
+    assert settings.read_text(encoding="utf-8") == "{not json"
+    assert (project / ".claude" / "rules" / "robottraderslab.md").is_file()
+
+
+def test_init_for_claude_refuses_a_folder_where_the_settings_belong(cli, project):
+    settings = project / ".claude" / "settings.json"
+    settings.mkdir(parents=True)
+
+    refused = cli.invoke(app, ["init", "claude"])
+
+    assert refused.exit_code == 1
+    assert f"Error: {settings} cannot be written (" in refused.stderr
+
+
+def test_init_for_claude_from_a_folder_inside_the_project_writes_the_settings_at_its_root(
+    cli, project, monkeypatch
+):
+    inside = project / "notes"
+    inside.mkdir()
+    monkeypatch.chdir(inside)
+
+    cli.invoke(app, ["init", "claude"])
+
+    assert (project / ".claude" / "settings.json").is_file()
+    assert list(inside.iterdir()) == []
+
+
+def test_init_for_agents_leaves_the_claude_settings_alone(cli, project):
+    cli.invoke(app, ["init", "agents"])
+
+    assert not (project / ".claude").exists()
 
 
 @pytest.mark.parametrize(("kind", "instructions"), AGENT_KINDS)
@@ -623,7 +668,7 @@ def test_what_stops_the_engine_is_recorded(
     monkeypatch.setattr(sys, "argv", ["rtlab", "live", "my-bot"])
     monkeypatch.setattr(logging, "shutdown", lambda: None)
 
-    with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc_info:
+    with caplog.at_level(logging.WARNING), pytest.raises(SystemExit) as exc_info:
         main()
 
     assert exc_info.value.code == exit_code

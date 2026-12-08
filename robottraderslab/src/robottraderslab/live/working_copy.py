@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from robottraderslab._internal import tool_file
+from robottraderslab._internal import replace_file, tool_file
 from robottraderslab.bootstrap import BotConfig, bot_file, expected_bot_file
 from robottraderslab.exceptions import BotCriticalError
 from robottraderslab_core import Symbol
@@ -15,7 +15,6 @@ logger = logging.getLogger(__name__)
 
 EDIT_REFUSED_VARIABLE = "RTLAB_EDIT_REFUSED"
 _WORKING_COPY_SUFFIX = ".working.toml"
-_WRITING_SUFFIX = ".writing"
 _STRATEGY_KEY = "strategy"
 _PROFILES_KEY = "profiles"
 _SYMBOL_KEY = "symbol"
@@ -207,11 +206,8 @@ def write_working_copy(path: Path, content: bytes) -> bool:
     Returns:
         Whether the copy now holds the bytes.
     """
-    writing = path.with_name(path.name + _WRITING_SUFFIX)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        writing.write_bytes(content)
-        writing.replace(path)
+        replace_file(path, content)
     except OSError as e:
         logger.error("Cannot write the working copy `%s`: %s", path, e)
         return False

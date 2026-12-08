@@ -1,3 +1,6 @@
+from collections.abc import Sequence
+from typing import Any
+
 import pandas as pd
 
 from robottraderslab.bootstrap import ReportConfig
@@ -14,11 +17,18 @@ def build_fill_inputs(
     ohlcv_provider: OHLCVProviderProtocol,
     *,
     report_config: ReportConfig,
+    profiles: Sequence[dict[str, Any]],
 ) -> AnalysisInputs:
-    """The curve is expected to open on the balance the run started with:
-    its first point is what every ratio divides by.
+    """Build the analysis inputs of a backtest from its fills and its curve.
+
+    The curve is expected to open on the balance the run started with: its
+    first point is what every ratio divides by.
+
+    Args:
+        profiles: The configurations the strategy ran, each profile's fills
+            being matched into trades among themselves.
     """
-    aggregation = create_trade_aggregation(fills)
+    aggregation = create_trade_aggregation(fills, profiles)
     reference_price, reference_symbol_str = resolve_reference(
         report_config.reference_symbol,
         report_config.reference_timeframe,

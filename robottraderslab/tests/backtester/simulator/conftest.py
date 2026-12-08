@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 from simulation_fixture import SimulationFixture
 
@@ -15,6 +17,8 @@ from robottraderslab.exchanges import (
     StopLoss,
 )
 from robottraderslab.futures import FuturesAccount
+from robottraderslab.strategies import StrategyRequirements
+from robottraderslab_core.engine import StepCount, to_step_count
 from robottraderslab_core.exchanges import PlacementReserve
 
 
@@ -73,6 +77,35 @@ async def declared_account(sim: SimulationFixture, btc_usdt_perp) -> FuturesAcco
     account = FuturesAccount(sim.exchange)
     await account._read_instruments([btc_usdt_perp])
     return account
+
+
+@pytest.fixture
+def strategy_requirements(
+    declared_account: FuturesAccount, btc_usdt_perp: Symbol
+) -> StrategyRequirements:
+    strategy_requirements = StrategyRequirements()
+    strategy_requirements.account.add(
+        declared_account, symbols=[btc_usdt_perp], positions=True
+    )
+    return strategy_requirements
+
+
+@pytest.fixture
+def venue_arrivals(
+    sim: SimulationFixture, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[OrderSide, StepCount, bool]]:
+    """The market orders in the order the simulated venue receives them, each as its side, its steps and its reduce-only flag."""
+    arrivals: list[tuple[OrderSide, StepCount, bool]] = []
+    place_market_order = sim.exchange.place_market_order
+
+    async def recorded(**order: Any) -> Any:
+        arrivals.append(
+            (order["side"], to_step_count(order["quantity"]), order["reduce_only"])
+        )
+        return await place_market_order(**order)
+
+    monkeypatch.setattr(sim.exchange, "place_market_order", recorded)
+    return arrivals
 
 
 @pytest.fixture

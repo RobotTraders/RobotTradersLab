@@ -127,7 +127,9 @@ class TestLoadExchangeErrors:
 
 
 class TestSettingsContract:
-    async def test_a_setting_the_connector_does_not_take_is_reported(self, caplog):
+    async def test_a_setting_the_connector_does_not_take_is_an_error_naming_the_fix(
+        self, caplog, logged_once
+    ):
         settings = {
             "exchange": "simulator",
             "initial_balance": {"USDT": 1000.0},
@@ -140,7 +142,9 @@ class TestSettingsContract:
             exchange = await load_exchange(settings)
 
         assert exchange.__class__.__name__ == "SimulatedFuturesExchange"
-        assert "rate_limit_safety_factor" in caplog.text
+        report = logged_once("rate_limit_safety_factor")
+        assert report.levelno == logging.ERROR
+        assert report.getMessage().endswith("; remove or correct it")
 
     async def test_settings_the_connector_takes_are_not_reported(self, caplog):
         settings = {

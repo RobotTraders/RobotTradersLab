@@ -20,6 +20,8 @@ from robottraderslab_core.engine import (
     Halt,
     OrderReplacement,
     attribute_fill_effects,
+    closing_quantity,
+    exact_share,
     finished,
     validate_closing_ratio,
     validate_price,
@@ -189,15 +191,21 @@ class FuturesAccount:
         The order takes the side opposite the tracked position. The venue nets
         every profile on the symbol into one position the tracked share may
         stand against, so the engine sends the part of the order that reduces
-        that position reduce-only, which free margin never refuses, and the
-        rest as a plain order placed after it. On a symbol whose tracked
-        positions the engine cannot tie to the venue's, that rest is cut and
-        logged at WARNING. The engine reads the venue's position from the
+        that position reduce-only, which free margin never refuses. The rest
+        goes reduce-only too once another order of the cycle gives it room,
+        and as a plain order only once nothing more of the position reduces
+        and a read of the venue's position agrees with what the engine counts;
+        it is not sent, with a WARNING, when the venue did not accept the
+        reduce-only part or the read disagrees or fails. On a symbol whose
+        tracked positions the engine cannot tie to the venue's, the rest goes
+        only as reduce-only pieces, and what no order gives room for is cut
+        and logged at WARNING. The engine reads the venue's position from the
         account's snapshot, and from the venue itself, once for the cycle, when
         the account declared no positions for the symbol; when that read
         fails, the order is sent reduce-only whole.
 
         Args:
+            symbol: The symbol the tracked position is held on.
             tracked: The position a `PositionTracker` holds under the id.
             closing_ratio: Share of the tracked position the order closes, the
                 whole of it by default.
@@ -210,7 +218,7 @@ class FuturesAccount:
                 carries no margin currency.
         """
         validate_closing_ratio(closing_ratio)
-        quantity = tracked.quantity * closing_ratio
+        quantity = float(exact_share(tracked.quantity, closing_ratio))
         return self._create_order(
             OrderSide.SELL if tracked.side is PositionSide.LONG else OrderSide.BUY,
             symbol,
@@ -262,16 +270,22 @@ class FuturesAccount:
         read answered, which then caps it.
 
         Args:
+            symbol: The symbol the position is held on.
             quantity: Quantity to sell, in the base currency; omit it to size
                 the order with the builder's `size`.
             reduce_only: Whether the order may only shrink the position,
-                never open the opposite side. True cuts a quantity above the
-                position to it, and logs the cut at WARNING, where the account
-                holds the position in its snapshot; False sends that
-                surplus as a plain order placed after the reduce-only part,
-                which can open the opposite side, except on a symbol whose
-                tracked positions the engine cannot tie to the venue's, where
-                the surplus is cut as True cuts it.
+                never open the opposite side. True, the default, sends a
+                quantity above the position reduce-only too once another order
+                of the cycle gives it room, and cuts what no order gives room
+                for, logging the cut at WARNING, where the account holds the
+                position in its snapshot. False sends that surplus the same
+                way, then what is still left as a plain order, which can open
+                the opposite side, only once nothing more of the position
+                reduces and a read of the venue's position agrees with what the
+                engine counts; that plain order is not sent, with a WARNING,
+                when the venue did not accept the reduce-only part or the read
+                disagrees or fails. On a symbol whose tracked positions the
+                engine cannot tie to the venue's, False acts as True.
 
         Raises:
             ValueError: If the quantity is zero, negative or NaN, or the
@@ -526,16 +540,22 @@ class FuturesAccount:
         read answered, which then caps it.
 
         Args:
+            symbol: The symbol the position is held on.
             quantity: Quantity to buy, in the base currency; omit it to size
                 the order with the builder's `size`.
             reduce_only: Whether the order may only shrink the position,
-                never open the opposite side. True cuts a quantity above the
-                position to it, and logs the cut at WARNING, where the account
-                holds the position in its snapshot; False sends that
-                surplus as a plain order placed after the reduce-only part,
-                which can open the opposite side, except on a symbol whose
-                tracked positions the engine cannot tie to the venue's, where
-                the surplus is cut as True cuts it.
+                never open the opposite side. True, the default, sends a
+                quantity above the position reduce-only too once another order
+                of the cycle gives it room, and cuts what no order gives room
+                for, logging the cut at WARNING, where the account holds the
+                position in its snapshot. False sends that surplus the same
+                way, then what is still left as a plain order, which can open
+                the opposite side, only once nothing more of the position
+                reduces and a read of the venue's position agrees with what the
+                engine counts; that plain order is not sent, with a WARNING,
+                when the venue did not accept the reduce-only part or the read
+                disagrees or fails. On a symbol whose tracked positions the
+                engine cannot tie to the venue's, False acts as True.
 
         Raises:
             ValueError: If the quantity is zero, negative or NaN, or the
@@ -761,6 +781,17 @@ class FuturesAccount:
     def _close_removed_position(self, symbol: Symbol) -> ClosePositionAction:
         return ClosePositionAction(
             exchange=self._exchange, symbol=symbol, tag=FLATTEN_TAG, is_exit=False
+        )
+
+    def _closing_quantity(
+        self,
+        symbol: Symbol,
+        quantity: float,
+        closing_ratio: float,
+        price: float | None,
+    ) -> float:
+        return closing_quantity(
+            self._instrument(symbol), symbol, quantity, closing_ratio, price=price
         )
 
     def _create_order(

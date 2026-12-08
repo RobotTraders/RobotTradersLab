@@ -445,10 +445,10 @@ class BaseSimulationEngine(ABC):
     ) -> None:
         order = trigger_order.order
         order.fired_level = trigger_order.trigger_price
+        self._order_book.remove_order(trigger_order)
         self._rest_order(order)
         if order.kind == _MARKET:
             self._execute_market_order(timestamp, cast(MarketOrder, order), fire_price)
-        self._order_book.remove_order(trigger_order)
         if order.kind == _LIMIT:
             self._match_limit_order(
                 timestamp, cast(LimitOrder, order), ohlcv, fire_price

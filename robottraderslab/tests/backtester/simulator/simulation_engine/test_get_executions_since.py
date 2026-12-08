@@ -332,3 +332,19 @@ class TestRecordsEveryFillKind:
         assert executions[-1].client_order_id is None
         assert executions[-1].realised_profit is not None
         assert executions[-1].realised_profit < 0.0
+
+    async def test_a_liquidation_is_numbered_next_after_the_fill_it_closes(
+        self, sim, btc_usdt_perp
+    ):
+        sim.simulation_engine.set_symbol_leverage(btc_usdt_perp, 5.0)
+        await sim.exchange.place_market_order(
+            symbol=btc_usdt_perp, side=OrderSide.BUY, quantity=1.0
+        )
+        sim.simulate_on_current_ohlcvs(btc_usdt_perp, close=50_000.0)
+        sim.simulate_on_current_ohlcvs(
+            btc_usdt_perp, low=39_000.0, high=42_000.0, close=50_000.0
+        )
+
+        entry, liquidation = await sim.exchange.get_executions_since(datetime.min, [])
+
+        assert liquidation.sequence == entry.sequence + 1

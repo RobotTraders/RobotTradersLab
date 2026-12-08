@@ -35,7 +35,8 @@ from .order_models import (
     StopLossOrder,
     TakeProfitOrder,
     TrailingStopOrder,
-    new_execution_id,
+    fill_kind,
+    new_execution_id_and_sequence,
     new_group_id,
     new_order_id,
     reported_reason,
@@ -166,7 +167,11 @@ class FuturesSimulationEngine(BaseSimulationEngine):
         return guard
 
     def rest_position_trailing_stop(
-        self, symbol: Symbol, trailing_share: float, quantity: float | None
+        self,
+        symbol: Symbol,
+        trailing_share: float,
+        quantity: float | None,
+        client_order_id: str | None,
     ) -> TrailingStopOrder:
         """Rest a trailing stop on the open position of the symbol.
 
@@ -179,6 +184,8 @@ class FuturesSimulationEngine(BaseSimulationEngine):
                 behind it, within (0, 1).
             quantity: The size the stop closes, in the units of the position's
                 quantity; `None` closes the whole position.
+            client_order_id: The id the stop carries; `None` for one placed
+                with no id.
         """
         trailing_stop = TrailingStopOrder(
             position_side=self._get_position_side(symbol),
@@ -187,6 +194,7 @@ class FuturesSimulationEngine(BaseSimulationEngine):
             best_price=self.get_last_price(symbol),
             trailing_share=trailing_share,
             reason=None,
+            client_order_id=client_order_id,
         )
         self._order_book.add_order(trailing_stop)
         return trailing_stop
@@ -435,33 +443,13 @@ class FuturesSimulationEngine(BaseSimulationEngine):
         fee_rate: float,
     ) -> None:
         self._order_book.remove_order(order)
-
-        position = self._positions.get(order.symbol)
-        if position is None:
-            raise ExchangeRecoverableError(
-                f"No position to exit for symbol: {order.symbol}"
-            )
-
-        if order.quantity is None:
-            exit_steps = position.quantity_steps
-        else:
-            exit_steps = min(position.quantity_steps, to_step_count(order.quantity))
+        position = _held_to_exit(self._positions.get(order.symbol), order)
+        exit_steps = _exit_steps(position, order)
         exit_quantity = to_quantity(exit_steps)
-
         rate = self.quote_conversion_rate(order.symbol)
         fee = exit_quantity * price * fee_rate * rate
-        released_margin = position.release_margin(exit_steps)
         realised_pnl = position.get_realised_PnL(exit_quantity, price) * rate
-        self._update_balance(
-            locked_delta=-released_margin,
-            total_delta=realised_pnl - fee,
-        )
-
-        position.reduce_position(exit_steps)
-        closed = position.quantity_steps == 0
-        if closed:
-            self._close_position(position)
-
+        self._reduce_position(position, exit_steps, realised_pnl - fee)
         self._last_fills[order.order_id] = VenueFill(
             order_id=order.order_id,
             symbol=order.symbol,
@@ -469,12 +457,36 @@ class FuturesSimulationEngine(BaseSimulationEngine):
             quantity=exit_quantity,
             timestamp=timestamp,
         )
+        self._record_exit(
+            order, position, timestamp, price, (exit_quantity, fee, realised_pnl)
+        )
+        self._trades_occurred_this_tick = True
 
+    def _reduce_position(
+        self, position: SimulatedPosition, steps: StepCount, balance_delta: float
+    ) -> None:
+        released_margin = position.release_margin(steps)
+        self._update_balance(locked_delta=-released_margin, total_delta=balance_delta)
+        position.reduce_position(steps)
+        if position.quantity_steps == 0:
+            self._close_position(position)
+
+    def _record_exit(
+        self,
+        order: ExitOrder,
+        position: SimulatedPosition,
+        timestamp: datetime,
+        price: float,
+        sent: tuple[float, float, float],
+    ) -> None:
+        quantity, fee, realised_pnl = sent
+        kind = fill_kind(order)
         reason = self._record_execution(
             order,
+            kind,
             timestamp=timestamp,
             price=price,
-            quantity=exit_quantity,
+            quantity=quantity,
             realised_profit=realised_pnl,
             fee=fee,
         )
@@ -482,28 +494,19 @@ class FuturesSimulationEngine(BaseSimulationEngine):
             timestamp,
             str(order.symbol),
             position.side,
-            exit_quantity,
-            exit_quantity,
+            quantity,
+            quantity,
             price,
             fee,
-            _get_exit_fill_type(closed, position.side),
+            _get_exit_fill_type(position.quantity_steps == 0, position.side),
             reason=reason,
             tag=tag_of(order.client_order_id),
             extra_fields=order.extra_fields,
-            rate=rate,
+            rate=self.quote_conversion_rate(order.symbol),
+            order_id=order.order_id,
+            order_kind=kind,
         )
-
-        if isinstance(order, StopLossOrder):
-            logger.info(
-                "SL FIRED %s @ %s side=%s qty=%s price=%s",
-                order.symbol,
-                timestamp,
-                position.side.value,
-                exit_quantity,
-                price,
-            )
-
-        self._trades_occurred_this_tick = True
+        _log_fired_stop(order, timestamp, position, quantity, price)
 
     def _handle_opposing_entry(
         self,
@@ -530,32 +533,10 @@ class FuturesSimulationEngine(BaseSimulationEngine):
         realised_pnl = existing.get_realised_PnL(close_quantity, price) * rate
 
         existing.reduce_position(close_steps)
-        position_closed = existing.quantity_steps == 0
-
-        reason = self._record_execution(
-            order,
-            timestamp=timestamp,
-            price=price,
-            quantity=close_quantity,
-            realised_profit=realised_pnl,
-            fee=close_fee,
+        self._record_exit(
+            order, existing, timestamp, price, (close_quantity, close_fee, realised_pnl)
         )
-        self._fill_recorder.record_fill(
-            timestamp,
-            str(order.symbol),
-            existing.side,
-            close_quantity,
-            close_quantity,
-            price,
-            close_fee,
-            _get_exit_fill_type(position_closed, existing.side),
-            reason=reason,
-            tag=tag_of(order.client_order_id),
-            extra_fields=order.extra_fields,
-            rate=rate,
-        )
-
-        if position_closed:
+        if existing.quantity_steps == 0:
             self._close_position(existing)
 
         remainder_steps = self._open_flipped_remainder(
@@ -654,8 +635,10 @@ class FuturesSimulationEngine(BaseSimulationEngine):
         fill_type: FillType,
         side: PositionSide,
     ) -> None:
+        kind = fill_kind(order)
         reason = self._record_execution(
             order,
+            kind,
             timestamp=timestamp,
             price=price,
             quantity=net_quantity,
@@ -675,6 +658,8 @@ class FuturesSimulationEngine(BaseSimulationEngine):
             tag=tag_of(order.client_order_id),
             extra_fields=order.extra_fields,
             rate=rate,
+            order_id=order.order_id,
+            order_kind=kind,
         )
 
     def _get_position_side(self, symbol: Symbol) -> PositionSide:
@@ -683,6 +668,7 @@ class FuturesSimulationEngine(BaseSimulationEngine):
     def _record_execution(
         self,
         order: ExitOrder,
+        kind: OrderType,
         *,
         timestamp: datetime,
         price: float,
@@ -700,6 +686,7 @@ class FuturesSimulationEngine(BaseSimulationEngine):
             return reported_reason(order, order.reason)
         execution = _execution_of(
             order,
+            kind,
             timestamp=timestamp,
             price=price,
             quantity=quantity,
@@ -722,9 +709,10 @@ class FuturesSimulationEngine(BaseSimulationEngine):
     ) -> None:
         if not self._record_executions:
             return
+        execution_id, sequence = new_execution_id_and_sequence()
         self._executions.append(
             Execution(
-                execution_id=new_execution_id(),
+                execution_id=execution_id,
                 order_id=new_order_id(),
                 symbol=symbol,
                 side=side.closing_side,
@@ -734,7 +722,35 @@ class FuturesSimulationEngine(BaseSimulationEngine):
                 kind=OrderType.LIQUIDATION,
                 realised_profit=-margin,
                 fee=0.0,
+                sequence=sequence,
             )
+        )
+
+    def _record_liquidation_fill(
+        self,
+        timestamp: datetime,
+        symbol: Symbol,
+        position: SimulatedPosition,
+        quantity: float,
+    ) -> None:
+        fill_type: FillType = (
+            "liquidate_long"
+            if position.side == PositionSide.LONG
+            else "liquidate_short"
+        )
+        self._fill_recorder.record_fill(
+            timestamp,
+            str(symbol),
+            position.side,
+            quantity,
+            quantity,
+            position.liquidation_price,
+            0.0,
+            fill_type,
+            reason="liquidation",
+            rate=self.quote_conversion_rate(symbol),
+            order_id=None,
+            order_kind=None,
         )
 
     def _close_position(self, position: SimulatedPosition) -> None:
@@ -781,31 +797,9 @@ class FuturesSimulationEngine(BaseSimulationEngine):
         liquidation_price = position.liquidation_price
 
         margin = position.locked_margin
-
-        self._update_balance(
-            locked_delta=-margin,
-            total_delta=-margin,
-        )
-
-        fill_type: FillType = (
-            "liquidate_long"
-            if position.side == PositionSide.LONG
-            else "liquidate_short"
-        )
-
+        self._update_balance(locked_delta=-margin, total_delta=-margin)
         liquidated_quantity = to_quantity(position.quantity_steps)
-        self._fill_recorder.record_fill(
-            timestamp,
-            str(symbol),
-            position.side,
-            liquidated_quantity,
-            liquidated_quantity,
-            liquidation_price,
-            0.0,
-            fill_type,
-            reason="liquidation",
-            rate=self.quote_conversion_rate(symbol),
-        )
+        self._record_liquidation_fill(timestamp, symbol, position, liquidated_quantity)
         self._record_liquidation(
             timestamp,
             symbol,
@@ -830,6 +824,45 @@ def _refusal_of(error: RuntimeError, doing: str) -> ExchangeRecoverableError:
     if isinstance(error, MissingConversionRateError):
         return ExchangeRecoverableError(f"{error}, {doing}")
     return InsufficientMarginError(f"{error}, {doing}")
+
+
+def _held_to_exit(
+    position: SimulatedPosition | None, order: ExitOrder
+) -> SimulatedPosition:
+    if position is None:
+        raise ExchangeRecoverableError(
+            f"No position to exit for symbol: {order.symbol}"
+        )
+    if order.side != position.side.closing_side:
+        raise ExchangeRecoverableError(
+            f"{order.symbol}: a {order.side} order does not reduce the "
+            f"{position.side} position the account holds"
+        )
+    return position
+
+
+def _exit_steps(position: SimulatedPosition, order: ExitOrder) -> StepCount:
+    if order.quantity is None:
+        return position.quantity_steps
+    return min(position.quantity_steps, to_step_count(order.quantity))
+
+
+def _log_fired_stop(
+    order: ExitOrder,
+    timestamp: datetime,
+    position: SimulatedPosition,
+    quantity: float,
+    price: float,
+) -> None:
+    if isinstance(order, StopLossOrder):
+        logger.info(
+            "SL FIRED %s @ %s side=%s qty=%s price=%s",
+            order.symbol,
+            timestamp,
+            position.side.value,
+            quantity,
+            price,
+        )
 
 
 def _determine_position_side(order: LimitOrder | MarketOrder) -> PositionSide:
@@ -866,6 +899,7 @@ def _get_exit_fill_type(closed: bool, side: PositionSide) -> FillType:
 
 def _execution_of(
     order: ExitOrder,
+    kind: OrderType,
     *,
     timestamp: datetime,
     price: float,
@@ -873,25 +907,18 @@ def _execution_of(
     realised_profit: float,
     fee: float,
 ) -> Execution:
+    execution_id, sequence = new_execution_id_and_sequence()
     return Execution(
-        execution_id=new_execution_id(),
+        execution_id=execution_id,
         order_id=order.order_id,
         symbol=order.symbol,
         side=order.side,
         price=price,
         quantity=quantity,
         timestamp=timestamp,
-        kind=_fill_kind(order),
+        kind=kind,
         realised_profit=realised_profit,
         fee=fee,
         client_order_id=order.client_order_id,
+        sequence=sequence,
     )
-
-
-def _fill_kind(order: ExitOrder) -> OrderType:
-    """A trigger-fired order's kind matches what a live venue reports for the
-    same fill.
-    """
-    if isinstance(order, LimitOrder | MarketOrder) and order.fired_level is not None:
-        return OrderType.TRIGGER
-    return order.kind

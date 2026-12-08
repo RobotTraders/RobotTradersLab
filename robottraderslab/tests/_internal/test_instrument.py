@@ -14,16 +14,6 @@ DOGE_USDT = Symbol.create("DOGE/USDT:USDT")
 BTC_USDT = Symbol.create("BTC/USDT:USDT")
 
 
-def _instrument(step: float, minimum: float | None) -> Instrument:
-    return Instrument(
-        quantity_step=step,
-        minimum_order_value=minimum,
-        maximum_leverage=None,
-        maximum_order_quantity=None,
-        maximum_market_order_quantity=None,
-    )
-
-
 class TestOrderQuantity:
     def test_a_quantity_under_one_step(self):
         instrument = _instrument(step=1.0, minimum=None)
@@ -142,3 +132,13 @@ class TestReadInstruments:
         assert account.long_entry(DOGE_USDT, 2.7).build().denial == (
             "Venue lists no perpetual for DOGE/USDT:USDT"
         )
+
+
+def _instrument(step: float, minimum: float | None) -> Instrument:
+    return Instrument(
+        quantity_step=step,
+        minimum_order_value=minimum,
+        maximum_leverage=None,
+        maximum_order_quantity=None,
+        maximum_market_order_quantity=None,
+    )

@@ -88,7 +88,7 @@ def test_an_exit_larger_than_the_position_is_cut_to_it_without_its_stop_loss(
     sent = exchange.place_market_order.await_args.kwargs
     assert sent["quantity"] == pytest.approx(1.0)
     assert sent["stop_loss"] is None
-    assert len(_lines(caplog, logging.WARNING, "exit-only mode cuts")) == 1
+    assert len(_lines(caplog, logging.WARNING, "is cut by 2")) == 1
 
 
 def test_a_move_of_the_stop_loss_is_sent(account, exchange, make_protection):

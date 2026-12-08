@@ -246,6 +246,40 @@ class TestCloseTrackedPosition:
 
         assert exit_order.quantity == 0.5
 
+    async def test_a_decimal_closing_ratio_closes_its_exact_share(
+        self, make_futures_account
+    ):
+        account = make_futures_account(quantity_step=0.01)
+        await account._read_instruments([BTCUSDT])
+
+        exit_order = account.close_tracked_position(
+            BTCUSDT, TrackedPosition(PositionSide.LONG, 0.1), closing_ratio=0.7
+        ).build()
+
+        assert exit_order.quantity == 0.07
+
+    async def test_a_share_under_one_step_is_built_carrying_its_denial(
+        self, make_futures_account
+    ):
+        account = make_futures_account(quantity_step=0.01)
+        await account._read_instruments([BTCUSDT])
+
+        exit_order = account.close_tracked_position(
+            BTCUSDT, TrackedPosition(PositionSide.LONG, 0.1), closing_ratio=0.05
+        ).build()
+
+        assert "under one quantity step" in exit_order.denial
+
+    def test_a_symbol_the_account_never_declared_is_refused_when_built(
+        self, make_futures_account
+    ):
+        builder = make_futures_account().close_tracked_position(
+            BTCUSDT, TrackedPosition(PositionSide.LONG, 0.1), closing_ratio=0.7
+        )
+
+        with pytest.raises(BotCriticalError, match="without declaring it"):
+            builder.build()
+
 
 class TestExitMarker:
     def test_a_long_exit_is_marked_an_exit(self, account):

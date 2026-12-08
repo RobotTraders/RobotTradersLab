@@ -194,7 +194,9 @@ def test_a_section_that_fails_runs_its_symbol_from_the_copy_in_exit_only_mode(
     assert entry_symbols(venue) == {str(ETH)}
     assert read_copy(bot_folder) == working_copy
     assert any(str(BTC) in line for line in logged(bot_folder, "ERROR")[:-1])
-    assert f"with {BTC} in exit-only mode" in logged(bot_folder, "ERROR")[-1]
+    exit_only = logged(bot_folder, "ERROR")[-1]
+    assert f"with {BTC} in exit-only mode" in exit_only
+    assert exit_only.endswith("bot.toml` and the next cycle trades on it")
 
 
 def test_two_failures_on_two_symbols_are_both_logged(bot_folder, venue):
@@ -624,7 +626,12 @@ def test_a_copy_that_cannot_be_written_runs_the_previous_copy(
     assert exit_code == 0
     assert read_copy(bot_folder) == working_copy
     assert "bot.working.toml" in logged(bot_folder, "ERROR")[0]
-    assert f"with {BTC} in exit-only mode" in logged(bot_folder, "ERROR")[-1]
+    exit_only = logged(bot_folder, "ERROR")[-1]
+    assert f"with {BTC} in exit-only mode" in exit_only
+    assert exit_only.endswith(
+        f"; fix the write of `{copy_of(bot_folder)}` and the next cycle trades "
+        f"on `{bot_folder / 'bot.toml'}`"
+    )
     assert logged(bot_folder, "WARNING") == []
     assert entry_symbols(venue) == {str(ETH)}
 

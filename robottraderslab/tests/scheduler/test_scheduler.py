@@ -173,7 +173,8 @@ def test_a_folder_without_a_bot_file_is_skipped_and_logged(
 
     assert [record.getMessage() for record in caplog.records] == [
         f"There is no `bot.toml` in `{bot_config.parent.with_name('ghost')}`, "
-        "skipping it"
+        "skipping it; restore `bot.toml` or correct the entry's `config` in the "
+        "registry"
     ]
     _assert_launched_alone(mock_subprocess, bot_config)
 
@@ -192,6 +193,7 @@ def test_reports_bots_that_exited_with_an_error(
         caplog.records[-1].getMessage()
         == "pilot exited 1, paused, next attempt at 09:08 UTC"
     )
+    assert caplog.records[-1].levelno == logging.CRITICAL
 
 
 def test_a_broken_config_is_paused_without_the_bots_own_message(
@@ -284,7 +286,10 @@ def test_registry_entry_without_a_bot_is_skipped_and_logged(
     with caplog.at_level(logging.ERROR):
         run_scheduler(registry_file)
 
-    assert "has no `config`" in caplog.text
+    (skipped,) = caplog.records
+    assert skipped.getMessage().endswith(
+        'has no `config`, skipping it; add `config = "<bot folder>"` to that entry'
+    )
     _assert_launched_alone(mock_subprocess, bot_config)
 
 
@@ -351,6 +356,37 @@ def test_a_notifier_setting_reaches_the_launched_bots(
     assert "DISCORD_LOG" not in os.environ
 
 
+@pytest.mark.parametrize(
+    ("shared_tables", "key"),
+    [
+        ('notifier = "broken"\n', "notifier"),
+        ("[notifier]\ndiscord = 1\n", "notifier.discord"),
+        ('exchanges = "broken"\n', "exchanges"),
+        ("[exchanges]\nbitget = 1\n", "exchanges.bitget"),
+    ],
+)
+@pytest.mark.parametrize(
+    "bot_entry",
+    [
+        '[[bot]]\nconfig = "pilot"\n',
+        '[[bot]]\nconfig = "pilot"\ntimeframes = ["15m"]\n',
+    ],
+    ids=["bot due", "bot not due"],
+)
+def test_a_scalar_where_a_shared_table_belongs_launches_nothing(
+    create_registry, bot_config, mock_subprocess, shared_tables, key, bot_entry
+):
+    registry_file = create_registry(shared_tables + bot_entry)
+
+    with pytest.raises(
+        BotCriticalError,
+        match=re.escape(f"`{key}` in the registry at `{registry_file}`"),
+    ):
+        run_scheduler(registry_file)
+
+    mock_subprocess.assert_not_awaited()
+
+
 def test_a_registry_without_exchange_settings_changes_nothing(
     create_registry, bot_config, mock_subprocess, monkeypatch
 ):
@@ -412,14 +448,15 @@ def test_two_consecutive_runs_both_launch(create_registry, bot_config, mock_subp
 
 
 def test_the_run_after_a_crash_launches(create_registry, bot_config, mock_subprocess):
-    registry_file = create_registry('exchanges = "broken"\n[[bot]]\nconfig = "pilot"\n')
+    registry_file = create_registry('[[bot]]\nconfig = "pilot"\n')
+    launched = mock_subprocess.return_value
+    mock_subprocess.side_effect = [KeyboardInterrupt, launched]
 
-    with pytest.raises(AttributeError):
+    with pytest.raises(KeyboardInterrupt):
         run_scheduler(registry_file)
-    create_registry('[[bot]]\nconfig = "pilot"\n')
     run_scheduler(registry_file)
 
-    mock_subprocess.assert_awaited_once()
+    launched.communicate.assert_awaited_once()
 
 
 def test_a_bot_outrunning_the_minute(
@@ -925,7 +962,8 @@ def test_a_folder_with_no_bot_file_and_an_unusable_working_copy_is_skipped_namin
     assert skip.getMessage() == (
         f"There is no `bot.toml` in `{copy_only_bot.parent}`, and its working "
         f"copy `{working_copy_file(copy_only_bot)}` cannot be used "
-        "(unreadable or not valid TOML), skipping it"
+        "(unreadable or not valid TOML), skipping it; restore `bot.toml` or "
+        "correct the entry's `config` in the registry"
     )
     assert nothing_registered.getMessage().startswith("No bots registered in")
 

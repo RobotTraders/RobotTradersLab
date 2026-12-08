@@ -1,5 +1,6 @@
+import asyncio
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from robottraderslab.exchanges import (
     OrderSide,
     PlacedOrder,
     PositionSide,
+    PositionSnapshot,
     client_order_id_carrying,
 )
 from robottraderslab.live.flatten import main
@@ -41,7 +43,7 @@ from robottraderslab.ma_strategy.futures_ma_strategy import (
     ProfileConfig,
 )
 from robottraderslab.strategies import ProfileStrategy
-from robottraderslab_core.engine import bot_segment
+from robottraderslab_core.engine import MAX_ATTEMPTS, bot_segment
 from robottraderslab_core.exchanges import PlacementReserve, tag_of
 from robottraderslab_core.ohlcv import OHLCVRow
 from robottraderslab_core.strategies import profile_tag
@@ -55,6 +57,7 @@ _TAKER_FEE = 0.01
 _INITIAL_BALANCE = 10_000.0
 _MARGIN_CURRENCY = "USDT"
 _ALL_FILLS = datetime.min.replace(tzinfo=UTC)
+_RUN_AGAIN = "; run the same `rtlab flatten` command again"
 
 _MA_PROFILE = """
 [[strategy.profiles]]
@@ -247,7 +250,7 @@ def test_omitting_symbol_targets_the_union_of_orders_and_positions(
 
 
 def test_a_recoverable_error_on_one_symbol_does_not_stop_the_others(
-    exchange, config_file, caplog
+    exchange, config_file, caplog, logged_once
 ):
     exchange.get_open_orders.side_effect = [
         [_order(_BTC), _order(_ETH)],
@@ -263,7 +266,9 @@ def test_a_recoverable_error_on_one_symbol_does_not_stop_the_others(
 
     assert exchange.cancel_orders_for_symbol.await_count == 2
     assert exit_code == 1
-    assert "Could not fully flatten" in caplog.text
+    refused_cancel = logged_once("Could not fully flatten")
+    assert refused_cancel.levelno == logging.ERROR
+    assert refused_cancel.getMessage().endswith(_RUN_AGAIN)
     assert str(_BTC) in caplog.text
 
 
@@ -277,35 +282,158 @@ def test_a_cancel_that_outlasts_its_retries_is_an_error(
         exit_code = _run(config_file, symbol="BTC/USDT:USDT")
 
     assert exit_code == 1
-    assert logged_once("Could not fully flatten").levelno == logging.ERROR
+    after_its_retries = logged_once("Could not fully flatten")
+    assert after_its_retries.levelno == logging.ERROR
+    assert after_its_retries.getMessage().endswith(_RUN_AGAIN)
 
 
-def test_a_refused_close_is_an_error_saying_the_position_stays_open(
+def test_an_order_left_open_is_an_error_saying_to_run_the_command_again(
     exchange, config_file, caplog, logged_once
 ):
-    exchange.get_open_positions.return_value = {_BTC: long_position(_BTC, 1.0)}
+    exchange.get_open_orders.side_effect = [[_order(_BTC)], [_order(_BTC)]]
+
+    with caplog.at_level(logging.WARNING):
+        exit_code = _run(config_file, symbol="BTC/USDT:USDT")
+
+    assert exit_code == 1
+    not_flat = logged_once("is NOT flat")
+    assert not_flat.levelno == logging.ERROR
+    assert not_flat.getMessage().endswith(_RUN_AGAIN)
+
+
+@pytest.mark.parametrize(
+    "held",
+    [long_position(_BTC, 1.0), short_position(_BTC, 1.0)],
+    ids=["long", "short"],
+)
+def test_a_refused_close_is_an_error_saying_the_position_stays_open(
+    exchange, config_file, caplog, logged_once, held
+):
+    exchange.get_open_positions.return_value = {_BTC: held}
     exchange.place_market_order.side_effect = ExchangeRecoverableError(
         "25202 Insufficient balance"
     )
 
     with caplog.at_level(logging.INFO):
-        _run(config_file, symbol="BTC/USDT:USDT")
+        exit_code = _run(config_file, symbol="BTC/USDT:USDT")
 
     refusal_record = logged_once("Could not close")
     assert refusal_record.levelno == logging.ERROR
-    assert "it stays open: 25202 Insufficient balance" in refusal_record.getMessage()
+    assert refusal_record.getMessage().endswith(
+        f"it stays open: 25202 Insufficient balance{_RUN_AGAIN}"
+    )
+    assert exit_code == 1
 
 
+@pytest.mark.parametrize(
+    "refusal_error",
+    [NoOpenPositionError, ExchangeRecoverableError],
+    ids=["no-position answer", "refusal read again"],
+)
 def test_a_close_on_a_position_already_gone_is_an_info(
-    exchange, config_file, caplog, logged_once
+    exchange, config_file, caplog, logged_once, refusal_error
 ):
-    exchange.get_open_positions.return_value = {_BTC: long_position(_BTC, 1.0)}
-    exchange.place_market_order.side_effect = NoOpenPositionError("No open position")
+    exchange.get_open_positions.side_effect = [
+        {_BTC: long_position(_BTC, 1.0)},
+        {},
+        {},
+    ]
+    exchange.place_market_order.side_effect = refusal_error(
+        "22002 No position to close"
+    )
+
+    with caplog.at_level(logging.INFO):
+        exit_code = _run(config_file, symbol="BTC/USDT:USDT")
+
+    gone_record = logged_once("Nothing left to close")
+    assert gone_record.levelno == logging.INFO
+    assert gone_record.getMessage() == (
+        "Nothing left to close of the long position on `BTC/USDT:USDT`, it is "
+        "already gone: 22002 No position to close"
+    )
+    assert all(record.levelno < logging.ERROR for record in caplog.records)
+    assert "Closed" not in caplog.text
+    assert exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("held", "read_again"),
+    [
+        (long_position(_BTC, 1.0), {_BTC: short_position(_BTC, 1.0)}),
+        (short_position(_BTC, 1.0), {_BTC: long_position(_BTC, 1.0)}),
+        (short_position(_BTC, 1.0), {}),
+        (long_position(_BTC, 1.0), {_ETH: long_position(_ETH, 1.0)}),
+    ],
+    ids=["long turned short", "short turned long", "short gone", "another symbol"],
+)
+def test_a_refused_close_of_a_position_no_longer_held_is_an_info(
+    exchange, config_file, caplog, logged_once, held, read_again
+):
+    exchange.get_open_positions.side_effect = [{_BTC: held}, read_again, read_again]
+    exchange.place_market_order.side_effect = ExchangeRecoverableError(
+        "22002 No position to close"
+    )
 
     with caplog.at_level(logging.INFO):
         _run(config_file, symbol="BTC/USDT:USDT")
 
     assert logged_once("Nothing left to close").levelno == logging.INFO
+    assert "Could not close" not in caplog.text
+
+
+def test_a_refused_close_read_again_after_a_transient_failure_is_an_info(
+    exchange, config_file, caplog, logged_once, monkeypatch
+):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(spec=asyncio.sleep))
+    exchange.get_open_positions.side_effect = [
+        {_BTC: long_position(_BTC, 1.0)},
+        ExchangeTransientError("timeout"),
+        {},
+        {},
+    ]
+    exchange.place_market_order.side_effect = ExchangeRecoverableError(
+        "22002 No position to close"
+    )
+
+    with caplog.at_level(logging.INFO):
+        exit_code = _run(config_file, symbol="BTC/USDT:USDT")
+
+    assert logged_once("Nothing left to close").levelno == logging.INFO
+    assert exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("read_errors", "read_failure"),
+    [
+        ([ExchangeTransientError("timeout")] * MAX_ATTEMPTS, "timeout"),
+        ([ExchangeRecoverableError("40001 Read refused")], "40001 Read refused"),
+    ],
+    ids=["transient past its retries", "refused"],
+)
+def test_a_refused_close_whose_position_cannot_be_read_again_may_still_be_open(
+    exchange, config_file, caplog, logged_once, monkeypatch, read_errors, read_failure
+):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(spec=asyncio.sleep))
+    exchange.get_open_positions.side_effect = [
+        {_BTC: long_position(_BTC, 1.0)},
+        *read_errors,
+        {_BTC: long_position(_BTC, 1.0)},
+    ]
+    exchange.place_market_order.side_effect = ExchangeRecoverableError(
+        "25202 Insufficient balance"
+    )
+
+    with caplog.at_level(logging.INFO):
+        exit_code = _run(config_file, symbol="BTC/USDT:USDT")
+
+    refusal_record = logged_once("Could not close")
+    assert refusal_record.levelno == logging.ERROR
+    assert refusal_record.getMessage() == (
+        "Could not close the long position on `BTC/USDT:USDT` and could not read "
+        "its position again, so it may still be open: the venue answered 25202 "
+        f"Insufficient balance, the read failed with {read_failure}{_RUN_AGAIN}"
+    )
+    assert exit_code == 1
 
 
 def test_a_critical_error_propagates(exchange, config_file):
@@ -398,14 +526,46 @@ class _FillingSimulator(SimulatedFuturesExchange):
 
 
 class _RefusingSimulator(_FillingSimulator):
+    """A venue refusing the orders on `refused`, then failing the next `failing_reads` position reads."""
+
     refused: Symbol | None = None
     refusal_error: type[ExchangeRecoverableError] = ExchangeRecoverableError
+    failing_reads: int = 0
+    _reads_to_fail: int = 0
 
     async def place_market_order(
         self, symbol: Symbol, side: OrderSide, quantity: float, **kwargs: Any
     ) -> PlacedOrder:
         if symbol == self.refused:
+            self._reads_to_fail = self.failing_reads
             raise self.refusal_error("not enough margin")
+        return await super().place_market_order(symbol, side, quantity, **kwargs)
+
+    async def get_open_positions(
+        self, symbols: Iterable[Symbol], *, with_protections: bool = False
+    ) -> dict[Symbol, PositionSnapshot]:
+        if self._reads_to_fail:
+            self._reads_to_fail -= 1
+            raise ExchangeTransientError("timeout")
+        return await super().get_open_positions(
+            symbols, with_protections=with_protections
+        )
+
+
+class _OvertakenSimulator(_FillingSimulator):
+    """A venue whose position, once `left` is set, shrinks to it just before the venue refuses the next order."""
+
+    left: float | None = None
+
+    async def place_market_order(
+        self, symbol: Symbol, side: OrderSide, quantity: float, **kwargs: Any
+    ) -> PlacedOrder:
+        if self.left is not None:
+            held = self.simulation_engine.open_positions[symbol]
+            await super().place_market_order(
+                symbol, held.side.closing_side, held.quantity - self.left
+            )
+            raise ExchangeRecoverableError("22002 No position to close")
         return await super().place_market_order(symbol, side, quantity, **kwargs)
 
 
@@ -425,6 +585,11 @@ def charging_simulator() -> Iterator[_FillingSimulator]:
 @pytest.fixture
 def refusing_simulator() -> Iterator[_RefusingSimulator]:
     yield from _plug_simulator(FeeRates(maker=0.0, taker=0.0), _RefusingSimulator)
+
+
+@pytest.fixture
+def overtaken_simulator() -> Iterator[_OvertakenSimulator]:
+    yield from _plug_simulator(FeeRates(maker=0.0, taker=0.0), _OvertakenSimulator)
 
 
 @pytest.fixture
@@ -538,6 +703,24 @@ async def test_a_leftover_beside_the_bots_own_position_goes_alone(
     assert simulator.simulation_engine.open_positions[_BTC].side == PositionSide.LONG
 
 
+async def test_an_external_flatten_writes_no_report_file_and_no_tracker_line(
+    simulator, make_ma_bot, caplog
+):
+    bot = make_ma_bot([(_BTC, "p1")])
+    await _a_profile_fills(simulator, _BTC, OrderSide.BUY, 0.02, "p1")
+    await _a_hand_fills(simulator, _BTC, OrderSide.BUY, 0.06)
+
+    with caplog.at_level(logging.DEBUG):
+        _run_external(bot)
+
+    assert not (bot.parent / ".rtlab" / "bot.reported.json").exists()
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "of the venue's position" in record.getMessage()
+    ] == []
+
+
 async def test_a_hand_made_short_netting_against_the_bots_long_is_bought_back(
     simulator, make_ma_bot
 ):
@@ -567,7 +750,7 @@ async def test_a_symbol_holding_only_its_profiles_position_is_named_clean(
 
 
 async def test_a_symbol_sitting_out_is_named_with_the_command_that_closes_it(
-    simulator, make_refusing_ma_bot, caplog
+    simulator, make_refusing_ma_bot, caplog, logged_once
 ):
     bot = make_refusing_ma_bot([(_BTC, "p1")], _ETH)
     await _a_profile_fills(simulator, _BTC, OrderSide.BUY, 0.02, "p1")
@@ -577,15 +760,13 @@ async def test_a_symbol_sitting_out_is_named_with_the_command_that_closes_it(
         exit_code = _run_external(bot)
 
     assert exit_code == 0
-    assert [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.WARNING
-    ] == [
+    sitting_out = logged_once("sits out the run because")
+    assert sitting_out.levelno == logging.ERROR
+    assert sitting_out.getMessage() == (
         "`ETH/USDT:USDT` sits out the run because one of its profiles was "
         f"refused, so this command leaves it and `rtlab flatten {bot.parent} "
         "ETH/USDT:USDT` closes it"
-    ]
+    )
 
 
 async def test_a_symbol_sitting_out_is_left_alone_while_the_others_are_closed(
@@ -623,7 +804,7 @@ async def test_a_symbol_the_bot_does_not_declare_is_left_alone(
 
 
 async def test_a_venue_settling_short_of_the_profiles_total_fails_the_run(
-    charging_simulator, make_ma_bot, caplog
+    charging_simulator, make_ma_bot, caplog, logged_once
 ):
     bot = make_ma_bot([(_BTC, "p1")])
     await _a_profile_fills(charging_simulator, _BTC, OrderSide.BUY, 0.05, "p1")
@@ -633,7 +814,8 @@ async def test_a_venue_settling_short_of_the_profiles_total_fails_the_run(
         exit_code = _run_external(bot)
 
     assert exit_code == 1
-    assert "still holds what no profile owns" in caplog.text
+    unowned = logged_once("still holds what no profile owns")
+    assert unowned.getMessage().endswith(_RUN_AGAIN)
     assert str(_BTC) in caplog.text
 
 
@@ -646,7 +828,7 @@ async def test_a_strategy_tracking_no_profile_is_refused(simulator, tmp_path):
 
 
 async def test_a_hand_holding_the_venue_on_the_other_side_is_refused(
-    simulator, make_ma_bot, caplog
+    simulator, make_ma_bot, caplog, logged_once
 ):
     bot = make_ma_bot([(_BTC, "p1")])
     await _a_hand_fills(simulator, _BTC, OrderSide.SELL, 0.10)
@@ -656,7 +838,13 @@ async def test_a_hand_holding_the_venue_on_the_other_side_is_refused(
         exit_code = _run_external(bot)
 
     assert exit_code == 1
-    assert "through flat" in caplog.text
+    refusal = logged_once("through flat")
+    assert refusal.levelno == logging.ERROR
+    assert f"flatten the symbol instead with `rtlab flatten {bot.parent} {_BTC}`" in (
+        refusal.getMessage()
+    )
+    verdict = logged_once("still holds what no profile owns")
+    assert not verdict.getMessage().endswith(_RUN_AGAIN)
     assert simulator.simulation_engine.open_positions[_BTC].quantity == 0.07
     assert simulator.simulation_engine.open_positions[_BTC].side == PositionSide.SHORT
 
@@ -684,7 +872,7 @@ async def test_a_refused_close_on_one_symbol_does_not_stop_the_others(
         (
             ExchangeTransientError,
             logging.ERROR,
-            "after its retries, so it may still be open",
+            f"after its retries, so it may still be open: not enough margin{_RUN_AGAIN}",
         ),
     ],
 )
@@ -706,6 +894,79 @@ async def test_an_external_close_that_goes_nowhere_is_reported_at_the_level_it_o
         _run_external(bot)
 
     assert logged_once(words).levelno == log_level
+
+
+@pytest.mark.parametrize(
+    ("left", "verdict"),
+    [(0.0, 1), (0.02, 0)],
+    ids=["a stop closed it all", "a hand took its share"],
+)
+async def test_a_refused_external_close_of_a_quantity_already_gone_is_an_info(
+    overtaken_simulator, make_ma_bot, caplog, logged_once, left, verdict
+):
+    bot = make_ma_bot([(_BTC, "p1")])
+    await _a_hand_joins_a_profile(overtaken_simulator, _BTC, 0.02, 0.06)
+    overtaken_simulator.left = left
+
+    with caplog.at_level(logging.INFO):
+        exit_code = _run_external(bot)
+
+    gone_record = logged_once("Nothing left to close")
+    assert gone_record.levelno == logging.INFO
+    assert gone_record.getMessage() == (
+        "Nothing left to close of the +0.06 no profile owns on `BTC/USDT:USDT`, "
+        "it is already gone: 22002 No position to close"
+    )
+    assert "Could not close" not in caplog.text
+    assert "removes the" not in caplog.text
+    assert exit_code == verdict
+
+
+async def test_a_refused_buy_back_of_a_position_a_stop_closed_is_an_info(
+    overtaken_simulator, make_ma_bot, caplog, logged_once
+):
+    bot = make_ma_bot([(_BTC, "p1")])
+    await _a_profile_fills(overtaken_simulator, _BTC, OrderSide.BUY, 0.05, "p1")
+    await _a_hand_fills(overtaken_simulator, _BTC, OrderSide.SELL, 0.03)
+    overtaken_simulator.left = 0.0
+
+    with caplog.at_level(logging.INFO):
+        _run_external(bot)
+
+    assert logged_once("Nothing left to close").levelno == logging.INFO
+    assert "Could not close" not in caplog.text
+
+
+async def test_a_refused_buy_back_of_a_position_still_held_is_an_error(
+    refusing_simulator, make_ma_bot, caplog, logged_once
+):
+    bot = make_ma_bot([(_BTC, "p1")])
+    await _a_profile_fills(refusing_simulator, _BTC, OrderSide.BUY, 0.05, "p1")
+    await _a_hand_fills(refusing_simulator, _BTC, OrderSide.SELL, 0.03)
+    refusing_simulator.refused = _BTC
+
+    with caplog.at_level(logging.INFO):
+        exit_code = _run_external(bot)
+
+    assert logged_once("Could not close").levelno == logging.ERROR
+    assert "Nothing left to close" not in caplog.text
+    assert exit_code == 1
+
+
+async def test_an_external_close_reads_its_position_again_with_the_runs_attempts(
+    refusing_simulator, make_ma_bot, caplog, logged_once
+):
+    bot = make_ma_bot([(_BTC, "p1")])
+    await _a_hand_joins_a_profile(refusing_simulator, _BTC, 0.02, 0.06)
+    refusing_simulator.refused = _BTC
+    refusing_simulator.failing_reads = 1
+
+    with caplog.at_level(logging.INFO):
+        _run_external(bot)
+
+    unread_record = logged_once("could not read its position again")
+    assert unread_record.levelno == logging.ERROR
+    assert "so it may still be open" in unread_record.getMessage()
 
 
 def test_another_symbols_open_order_does_not_fail_the_verdict(

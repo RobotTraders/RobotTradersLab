@@ -8,13 +8,14 @@ import numpy as np
 
 from robottraderslab._internal import (
     assemble_all_ohlcvs_from_requirements,
+    attribution_read_start,
     hold_margin_targets,
     log_strategy_slots,
-    split_exits,
     sweep_orphan_protections,
     widen_tracked_positions,
 )
 from robottraderslab.bootstrap import BotConfig
+from robottraderslab.planner import plan_sends
 from robottraderslab.strategies import (
     AccountSnapshots,
     BookKeeper,
@@ -99,22 +100,7 @@ class Backtester:
         self._simulation_engine.record_opening_equity(self._start_after)
         self._log_backtest_starting()
         self._strategy.generate_trading_signals(ohlcvs)
-
-        executions_window = timedelta(
-            seconds=_executions_window_seconds(requirements.ohlcv._get_all())
-        )
-        previous_timestamp: datetime | None = None
-        for timeframe_snapshot in ohlcvs._iter_timeframes(after=self._start_after):
-            fills_since = timeframe_snapshot.timestamp - executions_window
-            await self._process_timestamp(
-                requirements,
-                ohlcvs,
-                fills_since,
-                fills_since if previous_timestamp is None else previous_timestamp,
-                timeframe_snapshot,
-            )
-            previous_timestamp = timeframe_snapshot.timestamp
-
+        await self._process_timestamps(requirements, ohlcvs)
         self._simulation_engine.record_closing_equity()
         self._log_backtest_summary()
         return self._build_outputs()
@@ -137,30 +123,25 @@ class Backtester:
         sweep_orphan_protections(
             strategy_requirements.account, account_snapshots, bookkeeper
         )
-        await split_exits(strategy_requirements, account_snapshots, bookkeeper)
+        await plan_sends(strategy_requirements, account_snapshots, bookkeeper)
 
     async def _prepare_account_snapshots(
         self,
         strategy_requirements: StrategyRequirements,
         fills_since: datetime,
-        reported_since: datetime,
-        timeframe_snapshot: TimeframeSnapshot,
     ) -> AccountSnapshots:
         account_snapshots = await fetch_account_snapshots(
             strategy_requirements.account,
             executions_since=fills_since,
         )
         await hold_margin_targets(strategy_requirements.account, account_snapshots)
-        if strategy_requirements.tracker.refresh_all(
-            account_snapshots, reported_since, timeframe_snapshot.timestamp
-        ):
+        if strategy_requirements.tracker.refresh_all(account_snapshots):
             await widen_tracked_positions(
                 strategy_requirements,
                 account_snapshots,
                 executions_since=fills_since,
-                reported_since=reported_since,
-                reported_until=timeframe_snapshot.timestamp,
             )
+        strategy_requirements.tracker._report_all(attribution_read_start(fills_since))
         return account_snapshots
 
     async def _process_timestamp(
@@ -168,7 +149,6 @@ class Backtester:
         requirements: StrategyRequirements,
         ohlcvs: OHLCVs,
         fills_since: datetime,
-        reported_since: datetime,
         timeframe_snapshot: TimeframeSnapshot,
     ) -> None:
         self._log_timestamp_header(timeframe_snapshot)
@@ -178,7 +158,7 @@ class Backtester:
 
         bookkeeper = BookKeeper()
         account_snapshots = await self._prepare_account_snapshots(
-            requirements, fills_since, reported_since, timeframe_snapshot
+            requirements, fills_since
         )
         await self._book_actions(
             requirements, ohlcvs, account_snapshots, timeframe_snapshot, bookkeeper
@@ -191,6 +171,18 @@ class Backtester:
             await _invoke_callbacks(post_execution_callbacks)
 
         self._log_current_state()
+
+    async def _process_timestamps(
+        self, requirements: StrategyRequirements, ohlcvs: OHLCVs
+    ) -> None:
+        executions_window = timedelta(
+            seconds=_executions_window_seconds(requirements.ohlcv._get_all())
+        )
+        for timeframe_snapshot in ohlcvs._iter_timeframes(after=self._start_after):
+            fills_since = timeframe_snapshot.timestamp - executions_window
+            await self._process_timestamp(
+                requirements, ohlcvs, fills_since, timeframe_snapshot
+            )
 
     def _require_conversion_pairs(self, requirements: StrategyRequirements) -> None:
         """Register conversion rates and request the market data backing them.

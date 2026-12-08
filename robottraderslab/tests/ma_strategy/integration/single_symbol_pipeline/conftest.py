@@ -21,7 +21,9 @@ def backtest_outputs(bot_config: BotConfig) -> BacktestOutputs:
 
 @pytest.fixture(scope="session")
 def trade_aggregator(backtest_outputs: BacktestOutputs) -> TradeAggregator:
-    return create_trade_aggregation(backtest_outputs.fills)
+    return create_trade_aggregation(
+        backtest_outputs.fills, backtest_outputs.bot_config.strategy.profiles
+    )
 
 
 @pytest.fixture(scope="session")

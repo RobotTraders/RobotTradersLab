@@ -15,8 +15,6 @@ async def widen_tracked_positions(
     account_snapshots: AccountSnapshots,
     *,
     executions_since: datetime,
-    reported_since: datetime,
-    reported_until: datetime,
     max_attempts: int = MAX_ATTEMPTS,
     base_delay: float = BASE_DELAY_SECONDS,
 ) -> None:
@@ -33,15 +31,12 @@ async def widen_tracked_positions(
         executions_since: Where the candle's own read starts. The second
             read never starts later, so a strategy whose lookback already
             reaches past the attribution span keeps every fill it had.
-        reported_since: The open of the earliest candle the cycle closed.
-        reported_until: The close of the candles the cycle closed. Together
-            they decide whether a quantity no tracking id owns is news.
         max_attempts: Total retry attempts for transient errors, per read.
         base_delay: Base retry delay in seconds (doubled on each retry).
     """
     asking = requirements.tracker._unanchored()
     accounts = _accounts_by_name(requirements)
-    since = min(executions_since, datetime.now(UTC) - ATTRIBUTION_REACH)
+    since = attribution_read_start(executions_since)
     for requirement, symbols in asking:
         account = accounts[requirement.account.name]
         account_snapshot = account_snapshots.of(requirement.account)
@@ -63,9 +58,23 @@ async def widen_tracked_positions(
             executions,
             listed,
             since,
-            reported_since,
-            reported_until,
         )
+
+
+def attribution_read_start(executions_since: datetime) -> datetime:
+    """Return where the read widening an unanchored symbol starts.
+
+    It reaches back ninety days from now, or to the candle's own read when
+    that starts earlier, so no read of a cycle reaches a fill executed before
+    it.
+
+    Args:
+        executions_since: Where the candle's own read starts; a moment naming
+            no time zone is read as UTC, as the candles' own times are.
+    """
+    if executions_since.tzinfo is None:
+        executions_since = executions_since.replace(tzinfo=UTC)
+    return min(executions_since, datetime.now(UTC) - ATTRIBUTION_REACH)
 
 
 def _accounts_by_name(

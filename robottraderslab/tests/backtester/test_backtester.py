@@ -542,9 +542,10 @@ class TestExecutionsWindowSlidesByLookback:
 
 
 class TestReportingQuantityNoTrackingIdOwns:
-    def test_a_fill_no_tracking_id_owns_is_warned_about_on_its_candle_alone(
-        self, simulation_engine, fill_recorder, account, caplog
-    ):
+    @pytest.fixture
+    def strategy_buying_outside_its_profile(
+        self, account: FuturesAccount
+    ) -> StrategyProtocol:
         symbol = Symbol.create("BTC/USDT:USDT")
         tracking_id = TrackingId("BTC/USDT:USDT@1d#alpha")
 
@@ -578,12 +579,21 @@ class TestReportingQuantityNoTrackingIdOwns:
                     bookkeeper.add(account.long_entry(symbol, 1.0).build())
                     self._entered = True
 
+        return Strategy()
+
+    async def test_a_fill_no_tracking_id_owns_is_reported_on_its_candle_alone(
+        self,
+        simulation_engine,
+        fill_recorder,
+        strategy_buying_outside_its_profile,
+        caplog,
+    ):
         backtester = _backtester_over_flat_candles(
-            Strategy(), simulation_engine, fill_recorder, 6
+            strategy_buying_outside_its_profile, simulation_engine, fill_recorder, 6
         )
 
         with caplog.at_level(logging.INFO):
-            asyncio.run(backtester.run())
+            await backtester.run()
 
         unowned = [
             record
@@ -591,12 +601,34 @@ class TestReportingQuantityNoTrackingIdOwns:
             if "of the venue's position" in record.getMessage()
         ]
         assert [record.levelname for record in unowned] == [
-            "WARNING",
+            "ERROR",
             "INFO",
             "INFO",
             "INFO",
             "INFO",
         ]
+        assert (
+            unowned[0]
+            .getMessage()
+            .endswith("; `rtlab flatten <bot folder> --external` closes it")
+        )
+
+    async def test_a_backtest_writes_no_report_file(
+        self,
+        simulation_engine,
+        fill_recorder,
+        strategy_buying_outside_its_profile,
+        tmp_path,
+        monkeypatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        backtester = _backtester_over_flat_candles(
+            strategy_buying_outside_its_profile, simulation_engine, fill_recorder, 6
+        )
+
+        await backtester.run()
+
+        assert list(tmp_path.rglob("*")) == []
 
 
 class TestSplittingAnExitAgainstThePosition:

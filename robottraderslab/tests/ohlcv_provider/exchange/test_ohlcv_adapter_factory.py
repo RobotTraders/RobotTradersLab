@@ -183,14 +183,18 @@ class TestResolveAdapterClass:
 
 @pytest.mark.usefixtures("_stub_adapter_entry_points")
 class TestUnusableSettings:
-    async def test_a_setting_the_adapter_does_not_take_is_reported(self, caplog):
+    async def test_a_setting_the_adapter_does_not_take_is_an_error_naming_the_fix(
+        self, caplog, logged_once
+    ):
         factory = OhlcvAdapterFactory()
 
         with caplog.at_level(logging.WARNING):
             async with factory.using("stub_exchange", tick_type="mark"):
                 pass
 
-        assert "`tick_type`" in caplog.text
+        report = logged_once("`tick_type`")
+        assert report.levelno == logging.ERROR
+        assert report.getMessage().endswith("; remove or correct it")
 
     async def test_the_adapter_is_still_built_on_its_defaults(self):
         factory = OhlcvAdapterFactory()

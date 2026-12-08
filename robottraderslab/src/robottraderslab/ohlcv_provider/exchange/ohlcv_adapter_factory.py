@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from robottraderslab._internal import (
     ClassLoadingError,
     load_class,
-    settings_the_factory_does_not_take,
+    report_settings_the_factory_does_not_take,
 )
 from robottraderslab.exchanges import OhlcvAdapterProtocol
 
@@ -178,7 +178,12 @@ def _create_adapter_instance(adapter: str, **kwargs: Any) -> OhlcvAdapterProtoco
     if adapter.lower().startswith(_CCXT_PREFIX):
         kwargs[_CCXT_VENUE_SETTING] = adapter[len(_CCXT_PREFIX) :]
 
-    _warn_about_settings_the_adapter_does_not_take(adapter, adapter_class, kwargs)
+    report_settings_the_factory_does_not_take(
+        "OHLCV adapter",
+        adapter,
+        inspect.signature(adapter_class.create).parameters,
+        kwargs,
+    )
     instance: OhlcvAdapterProtocol = adapter_class.create(**kwargs)
     logger.debug(f"Loaded OHLCV adapter: {adapter}")
     return instance
@@ -197,22 +202,3 @@ def _adapter_class(adapter: str) -> Any:
 
 def _entry_point_name(adapter: str) -> str:
     return "ccxt" if adapter.lower().startswith(_CCXT_PREFIX) else adapter
-
-
-def _warn_about_settings_the_adapter_does_not_take(
-    adapter: str, adapter_class: Any, settings: dict[str, Any]
-) -> None:
-    """Say which configured settings this adapter has no use for.
-
-    The adapter is still built, on its own defaults, because a setting it
-    cannot use is not a reason to stop trading.
-    """
-    unknown = settings_the_factory_does_not_take(
-        inspect.signature(adapter_class.create).parameters, settings
-    )
-    if unknown:
-        logger.warning(
-            "OHLCV adapter '%s' takes no %s; it will use its own defaults",
-            adapter,
-            ", ".join(f"`{setting}`" for setting in unknown),
-        )

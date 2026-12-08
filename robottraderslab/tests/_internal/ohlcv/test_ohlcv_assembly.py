@@ -347,7 +347,7 @@ class TestDroppedPairs:
             (logging.ERROR, f"{eth_symbol}@1d: skipping this cycle: boom")
         ]
 
-    async def test_an_unlisted_symbol_is_logged_at_warning_by_default(
+    async def test_an_unlisted_symbol_is_logged_at_error_by_default(
         self, requirements, eth_symbol, caplog
     ):
         provider = _ProviderFailing(SymbolNotListedError("not listed"), {eth_symbol})
@@ -356,7 +356,7 @@ class TestDroppedPairs:
 
         assert logged(caplog) == [
             (
-                logging.WARNING,
+                logging.ERROR,
                 f"{eth_symbol}@1d: its profiles sit out this cycle: not listed",
             )
         ]

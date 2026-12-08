@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from importlib.resources import files
 from pathlib import Path
 
@@ -38,6 +39,23 @@ def test_each_shipped_skill_lands_in_its_folder(tmp_path, skill):
     assert (tmp_path / "agents" / "skills" / skill / "SKILL.md").read_text(
         encoding="utf-8"
     ) == (_SHIPPED / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+
+
+def _shipped_instruction_files() -> list[str]:
+    skills = sorted(skill.name for skill in (_SHIPPED / "skills").iterdir())
+    return ["AGENTS.md", *(f"skills/{skill}/SKILL.md" for skill in skills)]
+
+
+@pytest.mark.parametrize("name", _shipped_instruction_files())
+def test_every_shipped_instruction_file_forbids_opening_the_secrets_file(name):
+    shipped = (_SHIPPED / name).read_text(encoding="utf-8")
+
+    words = " ".join(shipped.split())
+
+    assert re.search(
+        r"never open, read, edit or print `(workspace/)?secrets\.toml`", words
+    )
+    assert "never ask for a key in the chat" in words
 
 
 def test_a_copy_already_there_is_written_afresh(tmp_path):

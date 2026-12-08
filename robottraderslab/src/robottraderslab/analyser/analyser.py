@@ -217,8 +217,9 @@ class Analyser(TradeMetricsMixin, EquityMetricsMixin):
 
         Args:
             fills: One row per fill, indexed by its timestamp, carrying the
-                symbol, side, gross and net quantities, price, fee and fill
-                type.
+                symbol, side, gross and net quantities, price, fee, fill
+                type, and the id and kind of the order behind it
+                (`order_id`, `order_kind`, empty for a liquidation).
             equity_curve: Equity by timestamp.
             ohlcv_provider: Candle source for the interactive chart and the
                 reference price.
@@ -227,7 +228,11 @@ class Analyser(TradeMetricsMixin, EquityMetricsMixin):
         """
         return cls.from_analysis_inputs(
             build_fill_inputs(
-                fills, equity_curve, ohlcv_provider, report_config=report_config
+                fills,
+                equity_curve,
+                ohlcv_provider,
+                report_config=report_config,
+                profiles=profiles,
             ),
             ohlcv_provider,
             report_config,
@@ -627,7 +632,7 @@ class Analyser(TradeMetricsMixin, EquityMetricsMixin):
                 start_date,
             )
         except (Exception, ExchangeCriticalError, BotCriticalError):
-            logger.error(
+            logger.warning(
                 "No chart page written for `%s`", indicators_name, exc_info=True
             )
             return None

@@ -5,14 +5,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from robottraderslab._internal import EX_TEMPFAIL, scheduler_file
+from robottraderslab._internal import EX_TEMPFAIL, replace_json, scheduler_file
 
 from .bot_copy import holds_usable_copy
 
 logger = logging.getLogger(__name__)
 
 _MEMORY_SUFFIX = ".launches.json"
-_WRITING_SUFFIX = ".writing"
 _PAUSE_MINUTES = (1, 2, 4, 5)
 
 
@@ -99,10 +98,7 @@ class LaunchMemory:
         """A run interrupted while writing leaves the memory of the run before
         it readable.
         """
-        self._memory_file.parent.mkdir(parents=True, exist_ok=True)
-        writing = self._memory_file.with_name(self._memory_file.name + _WRITING_SUFFIX)
-        writing.write_text(json.dumps(_written_launches(self._launches), indent=2))
-        writing.replace(self._memory_file)
+        replace_json(self._memory_file, _written_launches(self._launches))
 
 
 def _stored_launches(memory_file: Path) -> dict[str, BotLaunch]:

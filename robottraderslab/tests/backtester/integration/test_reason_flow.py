@@ -252,7 +252,7 @@ class TestReasonFlow:
         asyncio.run(backtester.run())
 
         fills_df = self.fill_recorder.get_fills()
-        aggregator = create_trade_aggregation(fills_df)
+        aggregator = create_trade_aggregation(fills_df, ())
 
         open_trades = aggregator.open_trades
         assert len(open_trades) == 1
@@ -296,7 +296,7 @@ class TestReasonFlow:
         asyncio.run(backtester.run())
 
         fills_df = self.fill_recorder.get_fills()
-        aggregator = create_trade_aggregation(fills_df)
+        aggregator = create_trade_aggregation(fills_df, ())
 
         assert len(aggregator._completed_trades) == 1
 
@@ -346,7 +346,7 @@ class TestReasonFlow:
         assert entry_tx["reason"] == "MA golden cross"
         assert exit_tx["reason"] == "MA death cross"
 
-        aggregator = create_trade_aggregation(fills_df)
+        aggregator = create_trade_aggregation(fills_df, ())
         assert len(aggregator._completed_trades) == 1
 
         trade_record = aggregator._completed_trades[0]
@@ -456,7 +456,7 @@ class TestReasonFlow:
         assert entry_tx["reason"] is None
         assert exit_tx["reason"] is None
 
-        aggregator = create_trade_aggregation(fills_df)
+        aggregator = create_trade_aggregation(fills_df, ())
         assert len(aggregator._completed_trades) == 1
 
         trade_record = aggregator._completed_trades[0]
@@ -514,7 +514,7 @@ class TestReasonFlow:
         fills_df = self.fill_recorder.get_fills()
         assert len(fills_df) == 4
 
-        aggregator = create_trade_aggregation(fills_df)
+        aggregator = create_trade_aggregation(fills_df, ())
         assert len(aggregator._completed_trades) == 2
 
         trades_sorted = sorted(aggregator._completed_trades, key=lambda t: t.entry_time)
@@ -580,7 +580,7 @@ class TestReasonFlow:
         assert exit_tx1["reason"] == "partial TP1"
         assert exit_tx2["reason"] == "partial TP2"
 
-        aggregator = create_trade_aggregation(fills_df)
+        aggregator = create_trade_aggregation(fills_df, ())
         assert len(aggregator._completed_trades) >= 1
 
         for trade_record in aggregator._completed_trades:
