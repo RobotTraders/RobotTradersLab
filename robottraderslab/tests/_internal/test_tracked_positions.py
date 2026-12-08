@@ -5,7 +5,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from robottraderslab import Symbol
-from robottraderslab._internal.tracked_positions import widen_tracked_positions
+from robottraderslab._internal.tracked_positions import (
+    attribution_read_start,
+    widen_tracked_positions,
+)
 from robottraderslab.exchanges import PositionSide, client_order_id_carrying
 from robottraderslab.strategies import (
     AccountSnapshot,
@@ -28,8 +31,6 @@ ETH = Symbol.create("ETH/USDT:USDT")
 LONG_AGO = datetime(2026, 1, 5, tzinfo=UTC)
 WITHIN_THE_READ = datetime(2026, 9, 1, tzinfo=UTC)
 CANDLE_READ = datetime(2026, 8, 25, tzinfo=UTC)
-CANDLE_OPEN = datetime(2026, 9, 17, tzinfo=UTC)
-CANDLE_CLOSE = datetime(2026, 9, 18, tzinfo=UTC)
 
 
 class _Account:
@@ -125,13 +126,11 @@ async def _settle(
     *,
     executions_since: datetime,
 ) -> None:
-    if requirements.tracker.refresh_all(account_snapshots, CANDLE_OPEN, CANDLE_CLOSE):
+    if requirements.tracker.refresh_all(account_snapshots):
         await widen_tracked_positions(
             requirements,
             account_snapshots,
             executions_since=executions_since,
-            reported_since=CANDLE_OPEN,
-            reported_until=CANDLE_CLOSE,
         )
 
 
@@ -284,32 +283,6 @@ async def test_a_candle_read_reaching_further_than_the_span_keeps_its_own_start(
     assert account.reads[0][0] == long_lookback
 
 
-async def test_a_hand_on_the_venue_before_the_candle_is_stated_and_not_warned(
-    create_run, caplog
-):
-    by_hand = _execution("e1", OrderSide.BUY, 0.06, LONG_AGO)
-    requirements, _, tracker = create_run([by_hand])
-
-    with caplog.at_level(logging.INFO):
-        await _settle(requirements, _snapshots(0.06, []), executions_since=CANDLE_READ)
-
-    assert tracker.get(ALPHA) is None
-    assert [record.levelname for record in caplog.records] == ["INFO"]
-    assert "+0.06" in caplog.text
-
-
-async def test_a_position_no_read_explains_names_how_far_back_it_reached(
-    create_run, caplog
-):
-    requirements, _, _ = create_run()
-
-    with caplog.at_level(logging.WARNING):
-        await _settle(requirements, _snapshots(0.06, []), executions_since=CANDLE_READ)
-
-    assert "+0.06" in caplog.text
-    assert "left unattributed" in caplog.text
-
-
 async def test_a_delisted_symbol_the_account_shows_no_position_on_is_settled_with_no_second_read(
     caplog,
 ):
@@ -455,3 +428,9 @@ async def test_the_second_read_leaves_out_a_delisted_symbol_beside_a_listed_one(
     assert account.reads[0][1] == [ETH]
     assert tracker.get(ALPHA) is None
     assert tracker.get(BETA) == TrackedPosition(PositionSide.LONG, 0.02)
+
+
+def test_a_read_start_naming_no_time_zone_is_read_as_utc():
+    started = attribution_read_start(datetime(2026, 1, 1))
+
+    assert started == datetime(2026, 1, 1, tzinfo=UTC)

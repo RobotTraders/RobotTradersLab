@@ -50,6 +50,8 @@ def fills() -> pd.DataFrame:
             "price": [100.0, 110.0, 50.0],
             "fee": [_FEE, _FEE, _FEE],
             "fill_type": ["enter_long", "exit_long", "enter_long"],
+            "order_id": ["1", "2", "3"],
+            "order_kind": ["market", "market", "market"],
         },
         index=pd.DatetimeIndex([_OPENED_AT, _CLOSED_AT, _CLOSED_AT]),
     )

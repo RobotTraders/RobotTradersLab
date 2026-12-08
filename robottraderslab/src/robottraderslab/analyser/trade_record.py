@@ -47,10 +47,19 @@ class TradeRecord:
     tag: str | None = None
 
     @classmethod
-    def from_entry(cls, fill: Mapping[str, Any]) -> "TradeRecord":
+    def from_entry(cls, fill: Mapping[str, Any], side: str) -> "TradeRecord":
+        """Open a trade on the fill, on the side of the position it opens.
+
+        Args:
+            fill: The fill opening the trade, holding its symbol, timestamp,
+                price, gross and net quantity and fee.
+            side: "long" or "short", the side of the profile's position the
+                fill opens, which on a netted account need not be the side the
+                account holds.
+        """
         return cls(
             symbol=fill["symbol"],
-            side=fill["side"],
+            side=side,
             entry_time=fill["timestamp"],
             entry_price=fill["price"],
             gross_quantity=fill["gross_quantity"],

@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 from datetime import datetime, timedelta
+from operator import attrgetter
 
 import pandas as pd
 
@@ -26,7 +27,7 @@ def build_equity_curve(
     there, and the window's own two edges, so the curve reaches exactly as
     far as the candles it is drawn against.
     """
-    booked = sorted(executions, key=lambda execution: execution.timestamp)
+    booked = sorted(executions, key=attrgetter("venue_order"))
     checkpoints = sorted(
         {
             since,

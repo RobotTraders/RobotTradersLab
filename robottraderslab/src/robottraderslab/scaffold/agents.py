@@ -5,6 +5,7 @@ from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
+from .json_file import read_json
 from .report import report_written
 
 _SHIPPED = files("robottraderslab") / "agents"
@@ -88,12 +89,7 @@ def _shipped_files(instructions: Path, skills: Path) -> dict[Path, Traversable]:
 def _read_manifest(project: Path, manifest: Path) -> dict[str, str]:
     if not manifest.is_file():
         return {}
-    try:
-        recorded = json.loads(manifest.read_text(encoding="utf-8"))
-    except UnicodeDecodeError as e:
-        raise _unreadable(manifest, "is not UTF-8 text") from e
-    except json.JSONDecodeError as e:
-        raise _unreadable(manifest, "is not valid JSON") from e
+    recorded = read_json(manifest, _unreadable)
     if not isinstance(recorded, dict) or not all(
         isinstance(name, str) and isinstance(digest, str)
         for name, digest in recorded.items()

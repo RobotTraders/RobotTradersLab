@@ -28,6 +28,29 @@ def new_order_id() -> str:
     return str(next(_order_ids))
 
 
+def new_execution_id_and_sequence() -> tuple[str, int]:
+    """Return a fresh execution id and the number it is built from.
+
+    Each call returns a number above every number it returned before in the
+    process, so the numbers order the fills of one candle as they were issued.
+    One order can fill in several executions, so the id is its own sequence,
+    distinct from the order id a fill's pieces share.
+    """
+    sequence = next(_execution_ids)
+    return f"x{sequence}", sequence
+
+
+def fill_kind(order: "ExitOrder") -> OrderType:
+    """Return the kind of order a fill of `order` reports.
+
+    A trigger-fired order's kind matches what a live venue reports for the
+    same fill.
+    """
+    if isinstance(order, LimitOrder | MarketOrder) and order.fired_level is not None:
+        return OrderType.TRIGGER
+    return order.kind
+
+
 def _get_order_id_field() -> Any:
     return field(default_factory=new_order_id, init=False)
 
@@ -35,13 +58,6 @@ def _get_order_id_field() -> Any:
 def new_group_id() -> str:
     """Return a fresh contingency-group id, drawn from a process-wide counter."""
     return f"g{next(_group_ids)}"
-
-
-def new_execution_id() -> str:
-    """One order can fill in several executions, so the id is its own sequence,
-    distinct from the order id a fill's pieces share.
-    """
-    return f"x{next(_execution_ids)}"
 
 
 @dataclass(kw_only=True, slots=True)

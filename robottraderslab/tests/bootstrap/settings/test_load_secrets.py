@@ -56,14 +56,18 @@ def test_the_exchange_a_secret_carries_is_not_masked(tmp_path):
     assert secrets["acct"]["api_key"].get_secret_value() == "a-real-key"
 
 
-def test_a_named_but_missing_secrets_file_warns_and_yields_nothing(tmp_path, caplog):
+def test_a_named_but_missing_secrets_file_is_an_error_naming_the_fix_and_yields_nothing(
+    tmp_path, caplog, logged_once
+):
     missing = tmp_path / "absent-secrets.toml"
 
     with caplog.at_level(logging.WARNING):
         secrets = load_secrets(missing)
 
     assert secrets == {}
-    assert "not found" in caplog.text
+    record = logged_once("not found")
+    assert record.levelno == logging.ERROR
+    assert record.getMessage().endswith("; correct `secrets_file` or create that file")
 
 
 def test_a_laid_out_secrets_example_yields_nothing_without_a_warning(tmp_path, caplog):

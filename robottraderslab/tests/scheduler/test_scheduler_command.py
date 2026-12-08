@@ -6,7 +6,10 @@ import pytest
 
 from robottraderslab._internal import LogLevel
 from robottraderslab.exceptions import BotCriticalError
+from robottraderslab.live import setup_live_logging
 from robottraderslab.scheduler.command import main
+
+LOGGING_HANDLER_GROUP = "robot_traders_lab.logging_handlers"
 
 
 @pytest.fixture(autouse=True)
@@ -202,6 +205,30 @@ def test_a_malformed_registry_still_configures_logging(setup_logging, create_reg
     assert logging_kwargs["log_name"] == "scheduler"
 
 
+@pytest.mark.parametrize(
+    ("shared_tables", "key"),
+    [
+        ('notifier = "broken"\n', "notifier"),
+        ("[notifier]\ndiscord = 1\n", "notifier.discord"),
+        ('exchanges = "broken"\n', "exchanges"),
+        ("[exchanges]\nbitget = 1\n", "exchanges.bitget"),
+    ],
+)
+def test_a_scalar_where_a_shared_table_belongs_still_configures_logging(
+    setup_logging, run_scheduler, create_registry, shared_tables, key
+):
+    registry_file = create_registry(shared_tables)
+
+    with pytest.raises(
+        BotCriticalError,
+        match=f"cannot start the scheduler: `{key}` in the registry at",
+    ):
+        main(registry_file)
+
+    run_scheduler.assert_not_called()
+    setup_logging.assert_called_once()
+
+
 def test_an_unusable_logging_level(run_scheduler, create_registry):
     registry_file = create_registry('[logging]\nfile_level = "warn"\n')
 
@@ -237,6 +264,38 @@ def test_a_notifier_plugin_that_is_not_installed(
     run_scheduler.assert_called_once_with(registry_file)
     assert setup_logging.call_args.kwargs["custom_handlers"] == {}
     assert "Running without the `nosuchplugin` notifier" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("refused_setting", "named_in_the_reason"),
+    [('colour = "x"', "colour"), ('level = "WARNNING"', "WARNNING")],
+    ids=["unknown_key", "unreadable_level"],
+)
+def test_a_log_handler_that_cannot_be_built_leaves_the_notifier_out(
+    run_scheduler,
+    setup_logging,
+    create_registry,
+    make_registered_adapter,
+    closed_root_handlers,
+    refused_setting,
+    named_in_the_reason,
+):
+    def make_handler(channel: str) -> logging.Handler:
+        return logging.NullHandler()
+
+    make_registered_adapter(make_handler, "recorder", group=LOGGING_HANDLER_GROUP)
+    setup_logging.side_effect = setup_live_logging
+    registry_file = create_registry(
+        f'[notifier.recorder.log]\nchannel = "ops"\n{refused_setting}\n'
+        '[[bot]]\nconfig = "pilot"\n'
+    )
+
+    main(registry_file)
+
+    run_scheduler.assert_called_once_with(registry_file)
+    scheduler_log = (registry_file.parent / "logs" / "scheduler.log").read_text()
+    assert "Running without the `recorder` notifier" in scheduler_log
+    assert named_in_the_reason in scheduler_log
 
 
 def test_a_bare_webhook_url_in_the_registry(run_scheduler, create_registry):

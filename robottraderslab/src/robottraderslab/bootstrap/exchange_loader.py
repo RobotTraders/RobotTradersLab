@@ -7,7 +7,7 @@ from robottraderslab._internal import (
     ClassLoadingError,
     find_class,
     load_class,
-    settings_the_factory_does_not_take,
+    report_settings_the_factory_does_not_take,
 )
 from robottraderslab.exceptions import ExchangeCriticalError
 from robottraderslab.exchanges import FuturesExchangeProtocol
@@ -41,8 +41,8 @@ async def load_exchange(
     _refuse_a_demo_the_connector_does_not_offer(
         exchange_name, declared, exchange_config
     )
-    _warn_about_settings_the_connector_does_not_take(
-        exchange_name, declared, exchange_config
+    report_settings_the_factory_does_not_take(
+        "Exchange connector", exchange_name, declared, exchange_config
     )
     exchange = await _create_exchange(factory, reveal_secrets(exchange_config))
     logger.debug(f"Exchange `{exchange_name}` loaded")
@@ -113,25 +113,6 @@ def _refuse_a_demo_the_connector_does_not_offer(
         f"Exchange connector '{exchange_name}' offers no demo environment; "
         f"the account asks for one with `{_DEMO_SETTING}`, so it does not trade"
     )
-
-
-def _warn_about_settings_the_connector_does_not_take(
-    exchange_name: str,
-    declared: Mapping[str, inspect.Parameter],
-    settings: dict[str, Any],
-) -> None:
-    """Say which configured settings this connector has no use for.
-
-    The exchange is still built, on its own defaults, because a setting it
-    cannot use is not a reason to stop trading.
-    """
-    unknown = settings_the_factory_does_not_take(declared, settings)
-    if unknown:
-        logger.warning(
-            "Exchange connector '%s' takes no %s; it will use its own defaults",
-            exchange_name,
-            ", ".join(f"`{setting}`" for setting in unknown),
-        )
 
 
 async def _create_exchange(

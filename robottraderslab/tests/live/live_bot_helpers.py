@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from robottraderslab.live.working_copy import write_working_copy
 
 SOL = Symbol.create("SOL/USDT:USDT")
 BOT_FOLDER = "probe-bot"
+CYCLES_KEY = "cycles"
 VENUE = "simulator"
 FAILING_VENUE = "unreachable"
 AN_OLD_MOMENT_NS = 1_000_000_000_000_000_000
@@ -27,8 +29,10 @@ BOOKED: list[BookedCall] = []
 SIGNALLED: list[Symbol] = []
 PROBE_STRATEGY = f"{__name__}.LiveProbe"
 PLAIN_STRATEGY = f"{__name__}.PlainProbe"
+MEMORY_STRATEGY = f"{__name__}.MemoryProbe"
 POSITION_STRATEGY = f"{__name__}.PositionProbe"
 SEEN_POSITIONS: list[PositionSnapshot | None] = []
+MEMORY_FOUND: list[dict[str, Any]] = []
 
 
 class LiveProbe(ProbeStrategy):
@@ -96,6 +100,35 @@ class PlainProbe(PlainStrategy):
             raise ValueError(MESSAGE)
         for symbol in (BTC, ETH):
             bookkeeper.add(self._account.long_entry(symbol, 1.0))
+
+
+class MemoryProbe(LiveProbe):
+    """A probe strategy that counts the profile cycles it books in its memory.
+
+    The memory each `setup` was handed goes into `MEMORY_FOUND`.
+    """
+
+    def __init__(self, **arguments: Any) -> None:
+        super().__init__(**arguments)
+        self._memory: dict[str, Any] = {}
+
+    def book_profile_actions(
+        self,
+        profile: Any,
+        ohlcvs: Any,
+        account_snapshots: Any,
+        timestamp: Any,
+        bookkeeper: Any,
+    ) -> None:
+        super().book_profile_actions(
+            profile, ohlcvs, account_snapshots, timestamp, bookkeeper
+        )
+        self._memory[CYCLES_KEY] = self._memory.get(CYCLES_KEY, 0) + 1
+
+    async def setup(self, requirements: Any) -> None:
+        await super().setup(requirements)
+        MEMORY_FOUND.append(copy.deepcopy(requirements.memory))
+        self._memory = requirements.memory
 
 
 PLAIN_PROBES: list[PlainProbe] = []
@@ -346,6 +379,7 @@ def forget_probes() -> None:
     BOOKED.clear()
     SIGNALLED.clear()
     SEEN_POSITIONS.clear()
+    MEMORY_FOUND.clear()
     PLAIN_PROBES.clear()
 
 

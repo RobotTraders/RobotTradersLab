@@ -13,7 +13,12 @@ from robottraderslab.bootstrap import (
 from robottraderslab.exceptions import BotCriticalError
 from robottraderslab.live import setup_live_logging
 
-from .scheduler import notifier_occasions, read_registry, run_scheduler
+from .scheduler import (
+    export_shared_settings,
+    notifier_occasions,
+    read_registry,
+    run_scheduler,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +42,7 @@ def main(registry: Path) -> int:
         occasions = notifier_occasions(entries)
         refuse_credentials_in_notifiers("notifier", occasions)
         notifier_config = occasions
+        export_shared_settings(entries)
         _start_logging(
             registry,
             entries.get("logging", {}),

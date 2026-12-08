@@ -390,6 +390,41 @@ class TestFlippingAPosition:
         assert trades.iloc[0]["exit_fee"] == pytest.approx(1.0)
 
 
+class TestExecutionsSharingAMoment:
+    def test_a_close_the_venue_booked_first_ends_the_leg_before_the_reentry(self):
+        opened = _execution(
+            execution_id="opened",
+            side=OrderSide.BUY,
+            price=100.0,
+            timestamp=datetime(2026, 8, 1, tzinfo=UTC),
+            realised_profit=None,
+            sequence=1,
+        )
+        reopened = _execution(
+            execution_id="a-reopened",
+            side=OrderSide.BUY,
+            price=120.0,
+            timestamp=datetime(2026, 8, 2, tzinfo=UTC),
+            realised_profit=None,
+            sequence=3,
+        )
+        closed = _execution(
+            execution_id="b-closed",
+            side=OrderSide.SELL,
+            price=110.0,
+            timestamp=datetime(2026, 8, 2, tzinfo=UTC),
+            realised_profit=10.0,
+            sequence=2,
+        )
+
+        trades = build_trades(
+            [opened, reopened, closed], since=_SINCE, until=_UNTIL
+        ).trades
+
+        assert len(trades) == 1
+        assert trades.iloc[0]["entry_price"] == 100.0
+
+
 class TestUnpairableClose:
     def test_a_close_with_nothing_open_is_not_a_trade(self):
         paired = build_trades(

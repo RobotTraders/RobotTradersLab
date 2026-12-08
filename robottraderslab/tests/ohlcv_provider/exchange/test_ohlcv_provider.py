@@ -428,7 +428,7 @@ class TestExchangeOHLCVProvider:
         with pytest.raises(type(failure), match=str(failure)):
             await assemble_available_ohlcvs_from_requirements(provider, requirements)
 
-    async def test_a_symbol_the_venue_does_not_list_is_dropped_from_the_live_assembly_at_warning(
+    async def test_a_symbol_the_venue_does_not_list_is_dropped_from_the_live_assembly_at_error(
         self, make_registered_adapter, caplog
     ):
         make_registered_adapter(_FailingAdapter, "failing_exchange")
@@ -450,7 +450,9 @@ class TestExchangeOHLCVProvider:
         assert assembled is None
         assert "its profiles sit out this cycle" in caplog.text
         assert "demo market of Bitget" in caplog.text
-        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+        assert [r.levelno for r in caplog.records if "sit out" in r.getMessage()] == [
+            logging.ERROR
+        ]
 
     async def test_a_symbol_the_venue_does_not_list_stops_the_backtest_assembly_as_a_data_error(
         self, make_registered_adapter

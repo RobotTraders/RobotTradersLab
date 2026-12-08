@@ -589,7 +589,10 @@ def _build_profiles(
                 raise
             symbol = _refused_symbol(refusal, section)
             refused_at.setdefault(symbol, index)
-            message = f"{refusal}; this profile sits out the run"
+            message = (
+                f"{refusal}; this profile sits out the run; "
+                "correct its section in `bot.toml`"
+            )
             refusals.append((symbol, message))
             logger.error(message)
             _collect_refusal(symbol, message)
@@ -626,7 +629,7 @@ def _beyond_refused_symbols(
             continue
         logger.error(
             "%s: left out of the run with profile %d, which was refused on the same "
-            "symbol",
+            "symbol; correct that profile's section in `bot.toml`",
             _where(cls, index, sections[index - 1]),
             refused_index,
         )

@@ -21,7 +21,6 @@ from robottraderslab_core.strategies import AccountSnapshot, AccountSnapshots
 _NO_RESERVE = PlacementReserve(margin_markup=0.0, fee_markup=0.0, notional_reserve=0.0)
 _PRICE = 100.0
 _SINCE = datetime.min
-_UNTIL = datetime.max
 
 _ALPHA_TAG = "1h-a"
 _BETA_TAG = "1h-b"
@@ -59,7 +58,7 @@ def _refresh(tracking: TrackerRequirements, account, sim) -> None:
         executions=sim.simulation_engine.get_executions_since(_SINCE),
         executions_declared=True,
     )
-    tracking.refresh_all(AccountSnapshots({account.name: snapshot}), _SINCE, _UNTIL)
+    tracking.refresh_all(AccountSnapshots({account.name: snapshot}))
 
 
 def _track(btc_usdt_perp, account) -> tuple[TrackerRequirements, PositionTracker]:

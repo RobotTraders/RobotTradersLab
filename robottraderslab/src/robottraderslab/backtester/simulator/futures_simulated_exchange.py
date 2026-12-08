@@ -75,7 +75,9 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
     """
 
     capabilities = FuturesCapabilities(
-        places_trailing_stop_orders=True, trigger_types=frozenset(TriggerType)
+        reserves_margin_on_resting_limit_orders=True,
+        places_trailing_stop_orders=True,
+        trigger_types=frozenset(TriggerType),
     )
 
     def __init__(
@@ -368,7 +370,7 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
     async def place_orders(
         self, requests: Sequence[OrderRequest]
     ) -> list[PlacedOrder | None]:
-        """Queue each order in turn: nothing here waits, so overlap buys nothing."""
+        """Queue each order in turn, the reduce-only market ones first: nothing here waits, so overlap buys nothing."""
         return await place_in_order(self, requests)
 
     async def modify_orders(
@@ -398,9 +400,11 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
         distance: float,
         activation_price: float | None = None,
         quantity: float | None = None,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
-        """Rest a trailing stop on the position, trailing the share of the last
-        price the distance makes, and report it among the open orders.
+        """Rest a trailing stop on the position and report it among the open orders.
+
+        The stop trails the share of the last price the distance makes.
 
         Args:
             distance: How far, in the quote currency, the stop stays behind the
@@ -408,6 +412,7 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
             activation_price: Not held by the simulator; any value is refused.
             quantity: Size the stop closes, in the units of the position's
                 quantity; none closes the whole position.
+            client_order_id: Carried by the stop the simulator rests.
 
         Raises:
             NoOpenPositionError: If no open position exists for `symbol`.
@@ -421,7 +426,7 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
             )
         self._get_open_position(symbol)
         share = distance / self.simulation_engine.get_last_price(symbol)
-        return await self._rest_trailing_stop(symbol, share, quantity)
+        return await self._rest_trailing_stop(symbol, share, quantity, client_order_id)
 
     async def update_position_trailing_stop(
         self,
@@ -429,6 +434,7 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
         distance: float,
         activation_price: float | None = None,
         quantity: float | None = None,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
         """Rest the new trailing stop, then cancel the others on the symbol.
 
@@ -438,6 +444,7 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
             activation_price: Not held by the simulator; any value is refused.
             quantity: Size the new stop closes, in the units of the position's
                 quantity; none closes the whole position.
+            client_order_id: Carried by the new stop the simulator rests.
 
         Raises:
             NoOpenPositionError: If no open position exists for `symbol`.
@@ -446,13 +453,19 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
                 last price within (0, 1).
         """
         return await replace_trailing_stops(
-            self, symbol, distance, activation_price, quantity
+            self, symbol, distance, activation_price, quantity, client_order_id
         )
 
     async def update_position_trailing_stop_ratio(
-        self, symbol: Symbol, distance_ratio: float
+        self,
+        symbol: Symbol,
+        distance_ratio: float,
+        client_order_id: str | None = None,
     ) -> PlacedOrder:
         """Rest the new trailing stop, then cancel the others on the symbol.
+
+        Args:
+            client_order_id: Carried by the new stop the simulator rests.
 
         Raises:
             NoOpenPositionError: If no open position exists for `symbol`.
@@ -462,7 +475,9 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
         return await replace_trailing_stops_with(
             self,
             symbol,
-            partial(self._rest_trailing_stop, symbol, distance_ratio, None),
+            partial(
+                self._rest_trailing_stop, symbol, distance_ratio, None, client_order_id
+            ),
         )
 
     async def update_position_stop_loss(
@@ -545,7 +560,11 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
             )
 
     async def _rest_trailing_stop(
-        self, symbol: Symbol, trailing_share: float, quantity: float | None
+        self,
+        symbol: Symbol,
+        trailing_share: float,
+        quantity: float | None,
+        client_order_id: str | None,
     ) -> PlacedOrder:
         if not is_trailing_share(trailing_share):
             raise BotCriticalError(
@@ -553,7 +572,7 @@ class SimulatedFuturesExchange(FuturesExchangeProtocol):
                 f"price within (0, 1); received {trailing_share}"
             )
         trailing_stop = self.simulation_engine.rest_position_trailing_stop(
-            symbol, trailing_share, quantity
+            symbol, trailing_share, quantity, client_order_id
         )
         return PlacedOrder(order_id=trailing_stop.order_id)
 

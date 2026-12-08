@@ -341,7 +341,14 @@ class TestStrategyTemplate:
 
         outputs = run_backtest(bot_config)
 
-        assert len(create_trade_aggregation(outputs.fills).trades) > 0
+        assert (
+            len(
+                create_trade_aggregation(
+                    outputs.fills, outputs.bot_config.strategy.profiles
+                ).trades
+            )
+            > 0
+        )
         assert set(outputs.fills["fill_type"]) == {
             "enter_long",
             "enter_short",

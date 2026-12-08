@@ -855,6 +855,9 @@ def fills_with_complete_trade() -> pd.DataFrame:
             "price": [45_000.0, 46_000.0],
             "fee": [45.0, 46.0],
             "fill_type": ["enter_long", "exit_long"],
+            "tag": ["1h-alpha", "1h-alpha"],
+            "order_id": ["1", "2"],
+            "order_kind": ["market", "market"],
         },
         index=pd.DatetimeIndex(
             [
@@ -915,6 +918,8 @@ class TestCreateAnalyser:
                 "price",
                 "fee",
                 "fill_type",
+                "order_id",
+                "order_kind",
             ]
         )
         return BacktestOutputs(
@@ -974,10 +979,14 @@ class TestCreateAnalyser:
         ]
         rows = []
         index = []
-        for symbol in symbols:
-            rows.append((symbol, "long", 1.0, 0.999, 100.0, 0.1, "enter_long"))
+        for order_id, symbol in enumerate(symbols):
+            rows.append(
+                (symbol, "long", 1.0, 0.999, 100.0, 0.1, "enter_long", f"{order_id}e")
+            )
             index.append(ts)
-            rows.append((symbol, "long", 0.999, 0.999, 105.0, 0.1, "exit_long"))
+            rows.append(
+                (symbol, "long", 0.999, 0.999, 105.0, 0.1, "exit_long", f"{order_id}x")
+            )
             index.append(ts)
         return pd.DataFrame(
             rows,
@@ -989,9 +998,10 @@ class TestCreateAnalyser:
                 "price",
                 "fee",
                 "fill_type",
+                "order_id",
             ],
             index=pd.DatetimeIndex(index),
-        )
+        ).assign(order_kind="market")
 
     def test_with_intra_candle_round_trips(
         self, fills_with_intra_candle_round_trips, equity_snapshots
@@ -1245,14 +1255,14 @@ class TestSavedRunFolder:
     ):
         ohlcv_provider.fetch_ohlcv.side_effect = RuntimeError("boom")
 
-        with caplog.at_level(logging.ERROR):
+        with caplog.at_level(logging.WARNING):
             outputs.create_analyser()
 
         run_folder = self._run_folder(bot_config)
         assert (run_folder / "bot.toml").exists()
         assert (run_folder / "report.txt").exists()
         assert not list(run_folder.glob("*.html"))
-        assert [record.levelno for record in caplog.records] == [logging.ERROR]
+        assert [record.levelno for record in caplog.records] == [logging.WARNING]
         assert "No chart page written" in caplog.text
 
     def test_a_run_that_closed_no_trade_saves_no_run_folder(self, outputs, bot_config):

@@ -1,8 +1,39 @@
 import inspect
+import logging
 from collections.abc import Iterable, Mapping
 
+logger = logging.getLogger(__name__)
 
-def settings_the_factory_does_not_take(
+
+def report_settings_the_factory_does_not_take(
+    plugin_kind: str,
+    name: str,
+    declared: Mapping[str, inspect.Parameter],
+    settings: Iterable[str],
+) -> None:
+    """Log at ERROR the configured settings a plugin's factory takes no parameter for.
+
+    The plugin is still built, on its own defaults, because a setting it
+    cannot use is not a reason to stop trading.
+
+    Args:
+        plugin_kind: What the plugin is called in the line, such as
+            `Exchange connector`.
+        name: The plugin's name in the configuration.
+        declared: The parameters of the plugin's factory.
+        settings: The names of the settings the configuration gives it.
+    """
+    unknown = _settings_the_factory_does_not_take(declared, settings)
+    if unknown:
+        logger.error(
+            "%s '%s' takes no %s; it will use its own defaults; remove or correct it",
+            plugin_kind,
+            name,
+            ", ".join(f"`{setting}`" for setting in unknown),
+        )
+
+
+def _settings_the_factory_does_not_take(
     declared: Mapping[str, inspect.Parameter], settings: Iterable[str]
 ) -> list[str]:
     """Name the configured settings a plugin factory has no parameter for.

@@ -1,6 +1,9 @@
 import math
 
+import pytest
+
 from robottraderslab import Symbol
+from robottraderslab.exceptions import ExchangeRecoverableError
 from robottraderslab.exchanges import OrderSide, PositionSide
 
 
@@ -74,6 +77,36 @@ class TestMarketOrderExecution:
 
         assert len(sim.open_orders) == 0
         assert len(sim.open_positions) == 0
+
+    async def test_exit_long_against_a_short_position_is_refused(
+        self, sim, btc_usdt_perp
+    ):
+        await self.place_enter_short(sim, btc_usdt_perp)
+        self.simulate_filled_market_order(sim, btc_usdt_perp)
+
+        with pytest.raises(
+            ExchangeRecoverableError, match="does not reduce the short position"
+        ):
+            await self.place_exit_long(sim, btc_usdt_perp, self.quantity / 2)
+
+        assert len(sim.open_orders) == 0
+        assert sim.open_positions[btc_usdt_perp].quantity == self.quantity
+        assert sim.open_positions[btc_usdt_perp].side == PositionSide.SHORT
+
+    async def test_exit_short_against_a_long_position_is_refused(
+        self, sim, btc_usdt_perp
+    ):
+        await self.place_enter_long(sim, btc_usdt_perp)
+        self.simulate_filled_market_order(sim, btc_usdt_perp)
+
+        with pytest.raises(
+            ExchangeRecoverableError, match="does not reduce the long position"
+        ):
+            await self.place_exit_short(sim, btc_usdt_perp, self.quantity / 2)
+
+        assert len(sim.open_orders) == 0
+        assert sim.open_positions[btc_usdt_perp].quantity == self.quantity
+        assert sim.open_positions[btc_usdt_perp].side == PositionSide.LONG
 
     async def test_exit_long_with_full_position(self, sim, btc_usdt_perp):
         await self.place_enter_long(sim, btc_usdt_perp)

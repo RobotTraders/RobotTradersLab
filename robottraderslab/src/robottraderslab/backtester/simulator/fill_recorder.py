@@ -5,7 +5,7 @@ from typing import Any, Literal, Protocol
 
 import pandas as pd
 
-from robottraderslab_core.exchanges import OrderSide, PositionSide
+from robottraderslab_core.exchanges import OrderSide, OrderType, PositionSide
 from robottraderslab_core.ohlcv import SymbolStr
 
 type FillType = Literal[
@@ -39,6 +39,9 @@ class FillRecorder(Protocol):
         tag: str | None = None,
         extra_fields: dict[str, Any] | None = None,
         rate: float = 1.0,
+        *,
+        order_id: str | None,
+        order_kind: OrderType | None,
     ) -> None:
         """Records a trade fill.
 
@@ -54,6 +57,11 @@ class FillRecorder(Protocol):
                 {"spread": 0.05, "rsi": 65})
             rate: Conversion rate from the quote currency into the account
                 currency at fill time; `fee` is already converted.
+            order_id: Id of the order the fill belongs to, shared by every
+                fill of that order; None for a fill no order made, such as a
+                liquidation.
+            order_kind: Kind of that order, as its execution reports it; None
+                for a fill no order made.
         """
 
 
@@ -72,6 +80,9 @@ class NullFillRecorder(FillRecorder):
         tag: str | None = None,
         extra_fields: dict[str, Any] | None = None,
         rate: float = 1.0,
+        *,
+        order_id: str | None,
+        order_kind: OrderType | None,
     ) -> None: ...
 
 
@@ -90,6 +101,9 @@ class FillPrinter(FillRecorder):
         tag: str | None = None,
         extra_fields: dict[str, Any] | None = None,
         rate: float = 1.0,
+        *,
+        order_id: str | None,
+        order_kind: OrderType | None,
     ) -> None:
         reason_str = f"Reason: {reason}" if reason else "Reason: None"
         tag_str = f"Tag: {tag}" if tag else "Tag: None"
@@ -125,6 +139,8 @@ class CacheFillRecorder(FillRecorder):
         "tag",
         "extra_fields",
         "rate",
+        "order_id",
+        "order_kind",
     ]
 
     def __init__(self) -> None:
@@ -148,6 +164,9 @@ class CacheFillRecorder(FillRecorder):
         tag: str | None = None,
         extra_fields: dict[str, Any] | None = None,
         rate: float = 1.0,
+        *,
+        order_id: str | None,
+        order_kind: OrderType | None,
     ) -> None:
         """Records a trade fill.
 
@@ -162,6 +181,11 @@ class CacheFillRecorder(FillRecorder):
                 {"spread": 0.05, "rsi": 65})
             rate: Conversion rate from the quote currency into the account
                 currency at fill time; `fee` is already converted.
+            order_id: Id of the order the fill belongs to, shared by every
+                fill of that order; None for a fill no order made, such as a
+                liquidation.
+            order_kind: Kind of that order, as its execution reports it; None
+                for a fill no order made.
         """
         fill = [
             timestamp,
@@ -176,6 +200,8 @@ class CacheFillRecorder(FillRecorder):
             tag,
             extra_fields,
             rate,
+            order_id,
+            order_kind,
         ]
         self._fills.append(fill)
 
@@ -195,6 +221,9 @@ class CacheFillRecorder(FillRecorder):
                 - fill_type: Full fill type
                 - reason: Reason for fill
                 - tag: Label the order carried, naming the profile that placed it
+                - rate: Quote-to-account conversion rate at fill time
+                - order_id: Order the fill belongs to; None for a liquidation
+                - order_kind: Kind of that order; None for a liquidation
                 - custom_*: Custom fields from extra_fields dict
             Index: datetime of each fill
         """

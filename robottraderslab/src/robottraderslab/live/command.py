@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 type _CustomHandlers = dict[str, dict[str, Any]]
 
 _LIVE_LOG_NAME = "live"
+_CORRECTION = "; correct `{}` and the next cycle trades on it"
+_WRITE_FIX = "; fix the write of `{}` and the next cycle trades on `{}`"
 
 
 def main(
@@ -266,7 +268,7 @@ def _fall_back(
     """
     level = _level_of(failures)
     _report_failures(cycle, failures, level)
-    _report_exit_only(cycle, touched, level)
+    _report_exit_only(cycle, touched, level, bool(failures))
     try:
         return _run(fallback, cycle, touched)
     except BotCriticalError as error:
@@ -307,14 +309,30 @@ def _report_failures(
         )
 
 
-def _report_exit_only(cycle: _Cycle, touched: TouchedSymbols, level: int) -> None:
-    """Name the symbols the working copy runs in exit-only mode."""
+def _report_exit_only(
+    cycle: _Cycle, touched: TouchedSymbols, level: int, edit_failed: bool
+) -> None:
+    """Name the symbols the working copy runs in exit-only mode.
+
+    An ERROR line says to correct the file when a failure of the file is the
+    cause, and to fix the write of the copy when the edit passed and its copy
+    could not be written.
+    """
     logger.log(
         level,
-        "Running the working copy of `%s` with %s in exit-only mode until it passes",
+        "Running the working copy of `%s` with %s in exit-only mode until it passes%s",
         cycle.config,
         _named(touched),
+        _what_to_do(cycle, level, edit_failed),
     )
+
+
+def _what_to_do(cycle: _Cycle, level: int, edit_failed: bool) -> str:
+    if level != logging.ERROR:
+        return ""
+    if edit_failed:
+        return _CORRECTION.format(cycle.config)
+    return _WRITE_FIX.format(cycle.copy_file, cycle.config)
 
 
 def _named(touched: TouchedSymbols) -> str:

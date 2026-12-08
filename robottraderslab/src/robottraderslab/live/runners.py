@@ -50,6 +50,8 @@ from robottraderslab_core.engine import (
 from robottraderslab_core.exchanges import OHLCVProviderProtocol, retry_on_transient
 
 from .livebot import LiveBot
+from .reported_outside import reported_file, reports_kept_in_process
+from .strategy_memory import memory_file
 from .working_copy import NO_SYMBOL, TouchedSymbols
 
 logger = logging.getLogger(__name__)
@@ -182,6 +184,8 @@ async def _run_livebot(
         on_fill=on_fill,
         on_placement=on_placement,
         exit_only_symbols=exit_only_symbols,
+        config_file=bot_config.config_file,
+        bot_name=bot_config.name,
     )
     await livebot.run()
 
@@ -194,7 +198,15 @@ async def _dry_run_livebot(
         strategy, ohlcv_provider = await _build_strategy_and_provider(
             bot_config, live_config, load_secrets(bot_config.secrets_file)
         )
-        livebot = _livebot(strategy, ohlcv_provider, live_config, moment, dry_run=True)
+        livebot = _livebot(
+            strategy,
+            ohlcv_provider,
+            live_config,
+            moment,
+            dry_run=True,
+            config_file=bot_config.config_file,
+            bot_name=bot_config.name,
+        )
         try:
             await livebot.run()
         except ExchangeCriticalError as error:
@@ -257,7 +269,7 @@ async def _load_account(
             retryable=ExchangeRecoverableError,
         )
     except ExchangeRecoverableError as e:
-        logger.error(f"Cannot initialize account: {e}")
+        logger.warning(f"Cannot initialize account: {e}")
         raise
 
 
@@ -280,6 +292,8 @@ def _livebot(
     *,
     on_fill: Iterable[OnOrderFilled] = (),
     on_placement: Iterable[OnOrderPlaced] = (),
+    config_file: Path | None,
+    bot_name: str,
     exit_only_symbols: frozenset[Symbol] = frozenset(),
     dry_run: bool = False,
 ) -> LiveBot:
@@ -294,6 +308,9 @@ def _livebot(
         exit_only_symbols=exit_only_symbols,
         dry_run=dry_run,
         clock=partial(_at, moment),
+        memory_file=None if config_file is None else memory_file(config_file),
+        reported_file=None if config_file is None else reported_file(config_file),
+        kept_reports=reports_kept_in_process(bot_name) if config_file is None else None,
     )
 
 

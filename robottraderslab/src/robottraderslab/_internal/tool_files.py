@@ -1,6 +1,10 @@
+import json
+import os
 from pathlib import Path
+from typing import Any
 
 _TOOL_DIR_NAME = ".rtlab"
+_WRITING_SUFFIX = ".writing"
 
 
 def tool_directory(folder: Path) -> Path:
@@ -20,6 +24,38 @@ def tool_file(owner: Path, suffix: str) -> Path:
     """
     resolved = owner.resolve()
     return tool_directory(resolved.parent) / resolved.with_suffix(suffix).name
+
+
+def replace_file(path: Path, content: bytes) -> None:
+    """Replace the file with the bytes, creating its folder when missing.
+
+    The new file is on disk before it replaces the old one, so a reader, or a
+    crash at any moment, leaves the previous file or the new one whole, never
+    part of one.
+
+    Raises:
+        OSError: If the folder cannot be created, the bytes cannot be written
+            or the file cannot be replaced; the previous file is left in place.
+    """
+    writing = path.with_name(path.name + _WRITING_SUFFIX)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(writing, "wb") as written:
+        written.write(content)
+        written.flush()
+        os.fsync(written.fileno())
+    writing.replace(path)
+
+
+def replace_json(path: Path, value: Any) -> None:
+    """Replace the file with the value written as JSON, as `replace_file` does.
+
+    Raises:
+        OSError: As `replace_file` does.
+        TypeError: If the value holds something JSON cannot write; nothing is
+            written.
+        ValueError: If the value refers to itself; nothing is written.
+    """
+    replace_file(path, json.dumps(value, indent=2).encode())
 
 
 def scheduler_file(registry: Path, suffix: str) -> Path:

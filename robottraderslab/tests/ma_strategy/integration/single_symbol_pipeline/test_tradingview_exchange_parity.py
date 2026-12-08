@@ -119,7 +119,7 @@ class TestParityWithTheExport:
     def test_every_trade_profit_matches_the_export(
         self, exchange_mode_outputs, exported_profits
     ):
-        trades = create_trade_aggregation(exchange_mode_outputs.fills).trades
+        trades = create_trade_aggregation(exchange_mode_outputs.fills, ()).trades
         our_profits = list(trades.sort_values("exit_time")["net_pnl"])
 
         assert len(our_profits) == len(exported_profits)

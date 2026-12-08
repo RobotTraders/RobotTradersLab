@@ -445,9 +445,10 @@ class TestACycleThatEndsBeforeTheAccountIsRead:
 
         _run_cycle(_Declaring(account, {BTC: "1d"}), ohlcv_provider, utc_now)
 
-        assert "Account state fetch failed, skipping cycle: refused" in messages_at(
-            caplog, logging.WARNING
-        )
+        assert (
+            "The holdings on the symbols the listing lacks could not be read, "
+            "nothing is reported this cycle: refused"
+        ) in messages_at(caplog, logging.WARNING)
         assert _holding_lines(caplog, logging.ERROR) == []
 
 

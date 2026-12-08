@@ -3,6 +3,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from operator import attrgetter
 
 import pandas as pd
 
@@ -71,7 +72,7 @@ def build_trades(
     unpriced = 0
     for symbol_executions in _by_symbol(executions).values():
         paired, counts = _pair_symbol(
-            sorted(symbol_executions, key=lambda execution: execution.timestamp),
+            sorted(symbol_executions, key=attrgetter("venue_order")),
             since=since,
             until=until,
         )

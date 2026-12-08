@@ -5,7 +5,7 @@ import pytest
 
 from robottraderslab import Symbol
 from robottraderslab.backtester.simulator import CacheFillRecorder
-from robottraderslab.exchanges import PositionSide
+from robottraderslab.exchanges import OrderType, PositionSide
 
 NOW = datetime.fromisoformat("2023-01-01")
 
@@ -46,6 +46,8 @@ def test_fill_cache_recorder_stores_transaction_in_correct_order(
         sample_transaction["fee"],
         sample_transaction["fill_type"],
         reason=None,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     transaction = fill_cache_recorder.fills[0]
@@ -62,6 +64,8 @@ def test_fill_cache_recorder_stores_transaction_in_correct_order(
         None,  # tag
         None,  # extra_fields
         1.0,  # rate
+        "1",
+        OrderType.MARKET,
     ]
     assert transaction == expected_order
 
@@ -79,6 +83,8 @@ def test_fill_cache_recorder_transactions_property_returns_deep_copy(
         sample_transaction["fee"],
         sample_transaction["fill_type"],
         reason=None,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     transactions = fill_cache_recorder.fills
@@ -104,6 +110,8 @@ def test_fill_cache_recorder_maintains_transaction_chronological_order(
             tx["fee"],
             tx["fill_type"],
             reason=None,
+            order_id="1",
+            order_kind=OrderType.MARKET,
         )
 
     recorded_timestamps = [tx[0] for tx in fill_cache_recorder.fills]
@@ -123,6 +131,8 @@ def test_fill_cache_recorder_dataframe_contains_all_transaction_fields(
         sample_transaction["fee"],
         sample_transaction["fill_type"],
         reason=None,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     df = fill_cache_recorder.get_fills()
@@ -158,6 +168,8 @@ def test_fill_cache_recorder_stores_reason(
         sample_transaction["fee"],
         sample_transaction["fill_type"],
         reason=reason,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     transaction = fill_cache_recorder.fills[0]
@@ -181,6 +193,8 @@ def test_records_transaction_with_extra_fields(fill_cache_recorder, sample_trans
         sample_transaction["fill_type"],
         reason="MA crossover",
         extra_fields=extra_fields,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     df = fill_cache_recorder.get_fills()
@@ -208,6 +222,8 @@ def test_records_transaction_without_extra_fields(
         sample_transaction["fill_type"],
         reason="MA crossover",
         extra_fields=None,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     df = fill_cache_recorder.get_fills()
@@ -231,6 +247,8 @@ def test_flattens_different_extra_fields_across_transactions(
         sample_transaction["fill_type"],
         reason="Entry",
         extra_fields={"spread": 0.05, "rsi": 65.2},
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     fill_cache_recorder.record_fill(
@@ -244,6 +262,8 @@ def test_flattens_different_extra_fields_across_transactions(
         "enter_long",
         reason="Entry",
         extra_fields={"volatility": 0.23},
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     fill_cache_recorder.record_fill(
@@ -257,6 +277,8 @@ def test_flattens_different_extra_fields_across_transactions(
         "exit_long",
         reason="Exit",
         extra_fields=None,
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     df = fill_cache_recorder.get_fills()
@@ -288,6 +310,8 @@ def test_handles_empty_extra_fields_dict(fill_cache_recorder, sample_transaction
         sample_transaction["fill_type"],
         reason="Entry",
         extra_fields={},
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     df = fill_cache_recorder.get_fills()
@@ -295,6 +319,41 @@ def test_handles_empty_extra_fields_dict(fill_cache_recorder, sample_transaction
     assert len(df) == 1
     custom_cols = [col for col in df.columns if col.startswith("custom_")]
     assert len(custom_cols) == 0
+
+
+def test_the_fills_frame_names_the_order_of_each_fill(fill_cache_recorder):
+    fill_cache_recorder.record_fill(
+        NOW,
+        "BTC/USDT:USDT",
+        PositionSide.LONG,
+        1.0,
+        1.0,
+        100.0,
+        0.1,
+        "exit_long",
+        reason=None,
+        order_id="7",
+        order_kind=OrderType.STOP_LOSS,
+    )
+    fill_cache_recorder.record_fill(
+        NOW,
+        "BTC/USDT:USDT",
+        PositionSide.SHORT,
+        2.0,
+        2.0,
+        90.0,
+        0.0,
+        "liquidate_short",
+        reason="liquidation",
+        order_id=None,
+        order_kind=None,
+    )
+
+    fills = fill_cache_recorder.get_fills()
+
+    assert fills["order_id"].iloc[0] == "7"
+    assert fills["order_kind"].iloc[0] == OrderType.STOP_LOSS
+    assert fills[["order_id", "order_kind"]].iloc[1].isna().all()
 
 
 def test_prefixes_extra_fields_to_avoid_column_conflicts(
@@ -311,6 +370,8 @@ def test_prefixes_extra_fields_to_avoid_column_conflicts(
         sample_transaction["fill_type"],
         reason="Entry",
         extra_fields={"symbol": "my_custom_symbol", "price": 123.45},
+        order_id="1",
+        order_kind=OrderType.MARKET,
     )
 
     df = fill_cache_recorder.get_fills()

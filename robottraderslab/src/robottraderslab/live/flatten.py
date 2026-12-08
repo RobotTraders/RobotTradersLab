@@ -60,6 +60,12 @@ logger = logging.getLogger(__name__)
 
 _VENUE_FILL_RETENTION = timedelta(days=90)
 _ONLY_PROFILES = "The account of `%s` holds only what its profiles own"
+_NOTHING_LEFT = "Nothing left to close of %s, it is already gone: %s"
+_RUN_AGAIN = "; run the same `rtlab flatten` command again"
+_UNREAD_AFTER_REFUSAL = (
+    "Could not close %s and could not read its position again, so it may still "
+    "be open: the venue answered %s, the read failed with %s%s"
+)
 
 
 def main(folder: Path, symbol: str | None, external: bool) -> int:
@@ -179,14 +185,33 @@ async def _flatten_symbol(
     try:
         await retry_on_transient(exchange.cancel_orders_for_symbol, symbol)
     except ExchangeTransientError as e:
-        logger.error("Could not fully flatten `%s` after its retries: %s", symbol, e)
+        logger.error(
+            "Could not fully flatten `%s` after its retries: %s%s",
+            symbol,
+            e,
+            _RUN_AGAIN,
+        )
         return
     except ExchangeRecoverableError as e:
-        logger.warning("Could not fully flatten `%s`: %s", symbol, e)
+        logger.error("Could not fully flatten `%s`: %s%s", symbol, e, _RUN_AGAIN)
         return
     logger.info("Cancelled open orders for `%s`", symbol)
     if position is not None:
         await _close_position(exchange, symbol, position)
+
+
+@dataclass(frozen=True, slots=True)
+class _Closing:
+    name: str
+    symbol: Symbol
+    steps: StepCount
+    kept_steps: StepCount
+
+    def remains_in(self, venue_position: PositionSnapshot | None) -> bool:
+        return (
+            venue_position is not None
+            and (position_steps(venue_position) - self.kept_steps) * self.steps > 0
+        )
 
 
 async def _close_position(
@@ -199,7 +224,13 @@ async def _close_position(
         position.quantity,
         reduce_only=True,
     )
-    if await _send_order(place_order, f"the {position.side} position on `{symbol}`"):
+    closing = _Closing(
+        name=f"the {position.side} position on `{symbol}`",
+        symbol=symbol,
+        steps=position_steps(position),
+        kept_steps=0,
+    )
+    if await _send_order(exchange, place_order, closing):
         logger.info(
             "Closed %s position on `%s`, quantity %s",
             position.side,
@@ -227,22 +258,27 @@ def _closing_order(
 
 
 async def _send_order(
+    exchange: FuturesExchangeProtocol,
     place_order: Callable[[], Awaitable[PlacedOrder]],
-    closing: str,
+    closing: _Closing,
     *,
     max_attempts: int = MAX_ATTEMPTS,
     base_delay: float = BASE_DELAY_SECONDS,
 ) -> bool:
     """Send an order that closes a quantity, retrying a transient failure, and say whether it went through.
 
-    A refusal or a transient failure of the order is logged and never raised:
-    a no-position answer at INFO, a transient failure that outlasts the
-    retries and any other refusal at ERROR. A critical error propagates.
+    A refusal or a transient failure of the order is logged and never raised.
+    A refused order is followed by a read of its symbol's position: a quantity
+    already gone is logged at INFO, as a no-position answer is, and a quantity
+    still there, a read that fails and a transient failure that outlasts the
+    retries at ERROR. A critical error propagates.
 
     Args:
+        exchange: The venue the order goes to, read again after a refusal.
         place_order: Sends the order.
-        closing: Names the quantity the order closes, for the line of a failure.
-        max_attempts: Total attempts for a transient failure.
+        closing: The quantity the order closes, named in the line of a failure.
+        max_attempts: Total attempts for a transient failure, of the order and
+            of the read.
         base_delay: Ceiling of the first retry delay in seconds.
     """
     try:
@@ -250,20 +286,57 @@ async def _send_order(
             place_order, max_attempts=max_attempts, base_delay=base_delay
         )
     except NoOpenPositionError as e:
-        logger.info(
-            "Nothing left to close of %s, the account holds no position: %s", closing, e
-        )
+        logger.info(_NOTHING_LEFT, closing.name, e)
     except ExchangeTransientError as e:
         logger.error(
-            "Could not close %s after its retries, so it may still be open: %s",
-            closing,
+            "Could not close %s after its retries, so it may still be open: %s%s",
+            closing.name,
             e,
+            _RUN_AGAIN,
         )
     except ExchangeRecoverableError as e:
-        logger.error("Could not close %s, it stays open: %s", closing, e)
+        try:
+            venue_position = await _read_position(
+                exchange, closing.symbol, max_attempts, base_delay
+            )
+        except ExchangeRecoverableError as read_error:
+            logger.error(_UNREAD_AFTER_REFUSAL, closing.name, e, read_error, _RUN_AGAIN)
+        else:
+            _report_refusal(closing, e, venue_position)
     else:
         return True
     return False
+
+
+async def _read_position(
+    exchange: FuturesExchangeProtocol,
+    symbol: Symbol,
+    max_attempts: int,
+    base_delay: float,
+) -> PositionSnapshot | None:
+    open_positions = await retry_on_transient(
+        exchange.get_open_positions,
+        [symbol],
+        max_attempts=max_attempts,
+        base_delay=base_delay,
+    )
+    return open_positions.get(symbol)
+
+
+def _report_refusal(
+    closing: _Closing,
+    refusal: ExchangeRecoverableError,
+    venue_position: PositionSnapshot | None,
+) -> None:
+    if closing.remains_in(venue_position):
+        logger.error(
+            "Could not close %s, it stays open: %s%s",
+            closing.name,
+            refusal,
+            _RUN_AGAIN,
+        )
+    else:
+        logger.info(_NOTHING_LEFT, closing.name, refusal)
 
 
 async def _verify_flat(
@@ -277,9 +350,10 @@ async def _verify_flat(
     remaining = _symbols_with_open_state(open_orders, open_positions) & target_symbols
     if remaining:
         logger.error(
-            "The account of `%s` is NOT flat: an open order or position remains on %s",
+            "The account of `%s` is NOT flat: an open order or position remains on %s%s",
             bot_name,
             sorted(remaining),
+            _RUN_AGAIN,
         )
         return 1
 
@@ -296,6 +370,10 @@ class _Attribution:
     symbol: Symbol
     venue_steps: StepCount
     profiles_steps: StepCount
+
+    @property
+    def external_quantity(self) -> float:
+        return to_quantity(self.external_steps)
 
     @property
     def external_steps(self) -> StepCount:
@@ -329,7 +407,7 @@ async def _flatten_external(
 
     for attribution in external:
         if _crosses_flat(attribution):
-            _refuse_crossing_flat(attribution)
+            _refuse_crossing_flat(attribution, folder)
             continue
         await _close_external_quantity(exchange, attribution, live_config)
 
@@ -355,7 +433,7 @@ async def _attribute_positions(
         max_attempts=live_config.retry.max_attempts,
         base_delay=live_config.retry.base_delay_seconds,
     )
-    requirements.tracker.refresh_all(account_snapshots, now, now)
+    requirements.tracker.refresh_all(account_snapshots)
     attributions = _attributions(requirements, account_snapshots)
     if not attributions:
         raise BotCriticalError(
@@ -420,7 +498,7 @@ def _owned_steps(
 
 def _report_sitting_out_symbols(sitting_out: Iterable[Symbol], folder: Path) -> None:
     for symbol in sorted(sitting_out):
-        logger.warning(
+        logger.error(
             "`%s` sits out the run because one of its profiles was refused, so "
             "this command leaves it and `rtlab flatten %s %s` closes it",
             symbol,
@@ -444,7 +522,7 @@ async def _close_external_quantity(
     attribution: _Attribution,
     live_config: LiveConfig,
 ) -> None:
-    external_quantity = to_quantity(attribution.external_steps)
+    external_quantity = attribution.external_quantity
     quantity = abs(external_quantity)
     side = OrderSide.SELL if attribution.external_steps > 0 else OrderSide.BUY
     place_order = _closing_order(
@@ -454,10 +532,10 @@ async def _close_external_quantity(
         quantity,
         reduce_only=_only_reduces(attribution),
     )
-    closing = f"the {external_quantity:+g} no profile owns on `{attribution.symbol}`"
     if await _send_order(
+        exchange,
         place_order,
-        closing,
+        _external_closing(attribution),
         max_attempts=live_config.retry.max_attempts,
         base_delay=live_config.retry.base_delay_seconds,
     ):
@@ -471,6 +549,18 @@ async def _close_external_quantity(
         )
 
 
+def _external_closing(attribution: _Attribution) -> _Closing:
+    return _Closing(
+        name=(
+            f"the {attribution.external_quantity:+g} no profile owns "
+            f"on `{attribution.symbol}`"
+        ),
+        symbol=attribution.symbol,
+        steps=attribution.external_steps,
+        kept_steps=attribution.profiles_steps,
+    )
+
+
 def _crosses_flat(attribution: _Attribution) -> bool:
     """The venue holds the hand's side, so the order restoring the profiles'
     total would carry the position through flat, and a fill no profile placed
@@ -481,15 +571,18 @@ def _crosses_flat(attribution: _Attribution) -> bool:
     return attribution.venue_steps * attribution.profiles_steps < 0
 
 
-def _refuse_crossing_flat(attribution: _Attribution) -> None:
-    logger.warning(
+def _refuse_crossing_flat(attribution: _Attribution, bot_folder: Path) -> None:
+    logger.error(
         "`%s`: the venue holds %+g against the %+g its profiles own, so removing "
         "the %+g no profile owns would take the position through flat and reset "
-        "every profile; flatten the symbol instead and let the bot re-enter",
+        "every profile; flatten the symbol instead with `rtlab flatten %s %s` "
+        "and let the bot re-enter",
         attribution.symbol,
         to_quantity(attribution.venue_steps),
         to_quantity(attribution.profiles_steps),
-        to_quantity(attribution.external_steps),
+        attribution.external_quantity,
+        bot_folder,
+        attribution.symbol,
     )
 
 
@@ -516,7 +609,7 @@ async def _verify_profiles_alone(
         base_delay=live_config.retry.base_delay_seconds,
     )
     unowned = [
-        (attribution.symbol, difference)
+        (attribution, difference)
         for attribution in attributions
         if (
             difference := position_steps(open_positions.get(attribution.symbol))
@@ -526,14 +619,25 @@ async def _verify_profiles_alone(
     ]
     if unowned:
         logger.error(
-            "The account of `%s` still holds what no profile owns: %s",
+            "The account of `%s` still holds what no profile owns: %s%s",
             bot_name,
             ", ".join(
-                f"{symbol} {to_quantity(difference):+g}"
-                for symbol, difference in unowned
+                f"{attribution.symbol} {to_quantity(difference):+g}"
+                for attribution, difference in unowned
             ),
+            _run_again_for(attribution for attribution, _ in unowned),
         )
         return 1
 
     logger.info(_ONLY_PROFILES, bot_name)
     return 0
+
+
+def _run_again_for(unowned: Iterable[_Attribution]) -> str:
+    """Return the advice to run the command again, empty when every symbol crosses flat.
+
+    The same command refuses a symbol crossing flat again.
+    """
+    if all(_crosses_flat(attribution) for attribution in unowned):
+        return ""
+    return _RUN_AGAIN

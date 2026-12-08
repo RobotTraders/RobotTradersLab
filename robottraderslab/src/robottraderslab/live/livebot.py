@@ -1,18 +1,23 @@
 import asyncio
+import copy
+import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
+from typing import Any
 
 from robottraderslab._internal import (
     DryRunFailure,
     assemble_available_ohlcvs_from_requirements,
     assume_margin_targets,
+    attribution_read_start,
     clean_removed_profiles,
     collect_profile_failures,
     confirm_booked_protections,
-    dropped_pair_report,
+    dropped_pair_sentence,
     failure_of,
     hold_margin_targets,
     listing_lacks,
@@ -22,7 +27,6 @@ from robottraderslab._internal import (
     report_unlisted_holdings,
     sitting_out_symbols,
     split_by_read,
-    split_exits,
     sweep_orphan_protections,
     widen_tracked_positions,
 )
@@ -32,6 +36,7 @@ from robottraderslab.exceptions import (
     ExchangeRecoverableError,
     SymbolNotListedError,
 )
+from robottraderslab.planner import plan_sends
 from robottraderslab.strategies import (
     AccountSnapshots,
     BookKeeper,
@@ -49,6 +54,7 @@ from robottraderslab_core.engine import (
     Notifications,
     OnOrderFilled,
     OnOrderPlaced,
+    ReportedOutside,
     execute_trading_actions,
     fetch_account_snapshots,
     read_instruments,
@@ -82,10 +88,16 @@ from .halts import (
     restrict_halted,
     without_actions_on,
 )
+from .reported_outside import keep_in_process, keep_reported, read_reported
+from .strategy_memory import read_memory, write_memory
 
 logger = logging.getLogger(__name__)
 
 _FETCH_FAILED = "Account state fetch failed, skipping cycle"
+_HOLDINGS_UNREAD = (
+    "The holdings on the symbols the listing lacks could not be read, "
+    "nothing is reported this cycle"
+)
 
 
 def utc_now() -> datetime:
@@ -110,6 +122,9 @@ class LiveBot:
         dry_run: bool = False,
         clock: Callable[[], datetime] = utc_now,
         requirements_factory: Callable[[], StrategyRequirements] = StrategyRequirements,
+        memory_file: Path | None = None,
+        reported_file: Path | None = None,
+        kept_reports: dict[str, dict[str, ReportedOutside]] | None = None,
     ) -> None:
         """Initialise a multi-timeframe live trading bot.
 
@@ -147,10 +162,29 @@ class LiveBot:
                 the first began.
             requirements_factory: Builds the requirements `setup` declares
                 into, fresh for each cycle.
+            memory_file: Where the strategy's memory is kept between cycles.
+                A cycle and a dry run hand `setup` what the file holds, and a
+                cycle writes the memory back when the strategy changed it; a
+                dry run writes nothing. None keeps no memory: nothing is read
+                or written.
+            reported_file: Where the bot keeps what it last reported of the
+                quantities held outside the strategy. A cycle and a dry run of
+                a strategy declaring a tracker read it after the settlement and
+                report each quantity against it, and a cycle writes it after
+                its lines, when what it reported differs or when the file
+                could not be used; a dry run writes nothing.
+            kept_reports: What a bot with no `reported_file` reported in this
+                process, by account name, then by the symbol's name; a cycle
+                reports against it and replaces it with what it reported, and a
+                dry run reads it and replaces nothing. With neither, each cycle
+                reports against nothing.
         """
         self._strategy = strategy
         self._ohlcv_provider = ohlcv_provider
         self._requirements_factory = requirements_factory
+        self._memory_file = memory_file
+        self._reported_file = reported_file
+        self._kept_reports = kept_reports
         self._on_fill = list(on_fill)
         self._report_fills = bool(self._on_fill)
         self._on_placement = list(on_placement)
@@ -311,7 +345,7 @@ class LiveBot:
         account_snapshots: AccountSnapshots,
         closing_timeframes: set[TimeFrame],
         notifications: Notifications,
-        reported_since: datetime,
+        fills_read_since: datetime,
     ) -> list[OrderFill]:
         """Book the closing timeframes, send what is booked, confirm its protections.
 
@@ -320,7 +354,7 @@ class LiveBot:
         """
         booked_fills = BookedFills(
             requirements.account,
-            reported_since,
+            fills_read_since,
             settling=self._report_fills,
             max_attempts=self._max_attempts,
             base_delay=self._base_delay,
@@ -511,9 +545,34 @@ class LiveBot:
                 f"nothing is reported this cycle: {e}"
             )
 
-    async def _load_strategy(self) -> StrategyRequirements:
-        """Load strategy with fresh requirements to avoid duplicates on retry."""
+    def _keep_memory(
+        self, requirements: StrategyRequirements, stored_memory: dict[str, Any]
+    ) -> None:
+        """Write the strategy's memory back when the cycle changed it.
+
+        A dry run writes nothing. Whatever the comparison or the write raises
+        is logged and never replaces the outcome of the cycle.
+        """
+        if self._memory_file is None or self._dry_run:
+            return
+        try:
+            if _serialised(requirements.memory) != _serialised(stored_memory):
+                write_memory(self._memory_file, requirements.memory)
+        except Exception as e:
+            logger.error(
+                "Cannot keep the strategy memory `%s`: %s", self._memory_file, e
+            )
+
+    async def _load_strategy(
+        self, stored_memory: dict[str, Any]
+    ) -> StrategyRequirements:
+        """Load strategy with fresh requirements to avoid duplicates on retry.
+
+        Each attempt gets its own copy of the stored memory, so what a failed
+        attempt left in its memory never reaches the next.
+        """
         requirements = self._requirements_factory()
+        requirements.memory = copy.deepcopy(stored_memory)
         await self._strategy.setup(requirements)
         await read_instruments(requirements.account)
         return requirements
@@ -604,6 +663,20 @@ class LiveBot:
                     notifications,
                 )
 
+    async def _plan_sends(
+        self,
+        requirements: StrategyRequirements,
+        account_snapshots: AccountSnapshots,
+        bookkeeper: BookKeeper,
+    ) -> None:
+        await plan_sends(
+            requirements,
+            account_snapshots,
+            bookkeeper,
+            max_attempts=self._max_attempts,
+            base_delay=self._base_delay,
+        )
+
     async def _process_timestamp(
         self,
         requirements: StrategyRequirements,
@@ -637,7 +710,7 @@ class LiveBot:
             requirements, account_snapshots, bookkeeper, engine_actions
         )
         self._drop_actions_on_closed_halts(bookkeeper)
-        await self._split_exits(requirements, account_snapshots, bookkeeper)
+        await self._plan_sends(requirements, account_snapshots, bookkeeper)
         await self._send_actions(bookkeeper, notifications, booked_fills)
         return bookkeeper.list_actions()
 
@@ -657,8 +730,19 @@ class LiveBot:
                 self._report_fills,
             )
         except ExchangeRecoverableError as e:
-            self._log.warning(f"{_FETCH_FAILED}: {e}")
+            self._log.error(f"{_FETCH_FAILED}: {e}", recoverable=True)
             return None
+
+    def _read_memory(self) -> dict[str, Any]:
+        if self._memory_file is None:
+            return {}
+        return read_memory(self._memory_file)
+
+    def _read_reported(self) -> dict[str, dict[str, ReportedOutside]] | None:
+        """Return what the bot last reported; None when its file could not be used."""
+        if self._reported_file is not None:
+            return read_reported(self._reported_file)
+        return {} if self._kept_reports is None else self._kept_reports
 
     def _reads_of(
         self, strategy_requirements: StrategyRequirements
@@ -756,7 +840,7 @@ class LiveBot:
                 strategy_requirements, unlisted_by_account, moment
             )
         except ExchangeRecoverableError as e:
-            self._log.warning(f"{_FETCH_FAILED}: {e}")
+            self._log.warning(f"{_HOLDINGS_UNREAD}: {e}")
 
     async def _report_holdings_of(
         self,
@@ -812,7 +896,14 @@ class LiveBot:
         bookkeeper._replace_actions([*engine_actions, *allowed])
 
     async def _run_cycle(self) -> None:
-        requirements = await self._set_up_strategy()
+        stored_memory = self._read_memory()
+        requirements = await self._set_up_strategy(stored_memory)
+        try:
+            await self._run_set_up_cycle(requirements)
+        finally:
+            self._keep_memory(requirements, stored_memory)
+
+    async def _run_set_up_cycle(self, requirements: StrategyRequirements) -> None:
         moment = self._clock()
         declared_timeframes = {r.timeframe for r in requirements.ohlcv._get_all()}
         closing_timeframes = self._booked_timeframes(declared_timeframes, moment)
@@ -873,13 +964,32 @@ class LiveBot:
         if post_execution_callbacks:
             await _invoke_callbacks(post_execution_callbacks)
 
+    def _report_outside(
+        self, requirements: StrategyRequirements, ohlcvs: OHLCVs
+    ) -> None:
+        """Report the quantities held outside the strategy against what was last reported, then keep it."""
+        if not requirements.tracker._get_all():
+            return
+        path = self._reported_file
+        stored = self._read_reported()
+        requirements.tracker._restore_reports(stored)
+        reported = requirements.tracker._report_all(
+            attribution_read_start(ohlcvs._earliest_candle_open())
+        )
+        if self._dry_run:
+            return
+        if path is not None:
+            keep_reported(path, stored, reported)
+        elif self._kept_reports is not None:
+            keep_in_process(self._kept_reports, reported)
+
     async def _send_booking(
         self,
         requirements: StrategyRequirements,
         ohlcvs: OHLCVs,
         account_snapshots: AccountSnapshots,
         closing_timeframes: set[TimeFrame],
-        reported_since: datetime,
+        fills_read_since: datetime,
     ) -> None:
         """Book the closing timeframes, send the booking and notify its fills."""
         notifications = Notifications(self._on_fill, self._on_placement)
@@ -889,7 +999,7 @@ class LiveBot:
             account_snapshots,
             closing_timeframes,
             notifications,
-            reported_since,
+            fills_read_since,
         )
         for order_fill in settled_fills:
             await notifications.record_fill(order_fill)
@@ -901,10 +1011,13 @@ class LiveBot:
         )
         await notifications.flush()
 
-    async def _set_up_strategy(self) -> StrategyRequirements:
+    async def _set_up_strategy(
+        self, stored_memory: dict[str, Any]
+    ) -> StrategyRequirements:
         """Run `setup`, retrying a transient error, and log the slots it fills."""
         requirements = await retry_on_transient(
             self._load_strategy,
+            stored_memory,
             max_attempts=self._max_attempts,
             base_delay=self._base_delay,
         )
@@ -920,14 +1033,12 @@ class LiveBot:
     ) -> None:
         """Settle the tracked positions, then book and send the closing timeframes.
 
-        A dry run books them and sends nothing.
+        The booked fills are read from the earliest open of the closed
+        candles. A dry run books them and sends nothing.
         """
         closed = candle_windows(requirements.ohlcv, ohlcvs, closing_timeframes)
-        reported_since = min(window.start for window in closed.values())
-        reported_until = max(window.end for window in closed.values())
-        if not await self._settle_tracker(
-            requirements, ohlcvs, account_snapshots, reported_since, reported_until
-        ):
+        fills_read_since = min(window.start for window in closed.values())
+        if not await self._settle_tracker(requirements, ohlcvs, account_snapshots):
             return
         if self._dry_run:
             self._dry_run_booking(
@@ -935,7 +1046,11 @@ class LiveBot:
             )
             return
         await self._send_booking(
-            requirements, ohlcvs, account_snapshots, closing_timeframes, reported_since
+            requirements,
+            ohlcvs,
+            account_snapshots,
+            closing_timeframes,
+            fills_read_since,
         )
 
     async def _settle_tracker(
@@ -943,50 +1058,44 @@ class LiveBot:
         requirements: StrategyRequirements,
         ohlcvs: OHLCVs,
         account_snapshots: AccountSnapshots,
-        reported_since: datetime,
-        reported_until: datetime,
     ) -> bool:
-        """Refresh the tracked positions, False when it failed."""
+        """Refresh the tracked positions and report what no profile owns, False when the refresh failed.
+
+        A failure of the report is logged and leaves the cycle to book.
+        """
         try:
-            if requirements.tracker.refresh_all(
-                account_snapshots, reported_since, reported_until
-            ):
+            if requirements.tracker.refresh_all(account_snapshots):
                 await widen_tracked_positions(
                     requirements,
                     account_snapshots,
                     executions_since=ohlcvs._earliest_candle_open(),
-                    reported_since=reported_since,
-                    reported_until=reported_until,
                     max_attempts=self._max_attempts,
                     base_delay=self._base_delay,
                 )
         except ExchangeRecoverableError as e:
-            self._log.warning(
-                f"Tracked position settlement failed, skipping cycle: {e}"
+            self._log.error(
+                f"Tracked position settlement failed, skipping cycle: {e}",
+                recoverable=True,
             )
             return False
         except Exception as e:
             self._log.error(f"Internal error refreshing tracked positions: {e}")
             return False
+        try:
+            self._report_outside(requirements, ohlcvs)
+        except Exception as e:
+            self._log.error(
+                f"Internal error reporting the quantities held outside the strategy: {e}"
+            )
         return True
-
-    async def _split_exits(
-        self,
-        requirements: StrategyRequirements,
-        account_snapshots: AccountSnapshots,
-        bookkeeper: BookKeeper,
-    ) -> None:
-        await split_exits(
-            requirements,
-            account_snapshots,
-            bookkeeper,
-            max_attempts=self._max_attempts,
-            base_delay=self._base_delay,
-        )
 
 
 def _newest_snapshot(ohlcvs: OHLCVs) -> TimeframeSnapshot:
     return next(ohlcvs._iter_timeframes(start_idx=-1))
+
+
+def _serialised(memory: dict[str, Any]) -> str:
+    return json.dumps(memory, sort_keys=True)
 
 
 async def _record_reconciled_fill(
@@ -1053,15 +1162,16 @@ class _CycleLog:
     def dropped_pair(
         self, symbol: Symbol, timeframe: TimeFrame, outcome: BaseException
     ) -> None:
-        """Report a pair the fetch dropped, a recoverable failure of a dry run.
+        """Report a pair the fetch dropped, a failure of a dry run.
 
-        The profiles of its symbol are left unverified on it.
+        The failure is recoverable unless the venue does not list the symbol,
+        which only the configuration corrects. The profiles of its symbol are
+        left unverified on it.
         """
-        _, sentence = dropped_pair_report(symbol, timeframe, outcome)
         self._report(
             symbol,
-            sentence,
-            True,
+            dropped_pair_sentence(symbol, timeframe, outcome),
+            not isinstance(outcome, SymbolNotListedError),
             partial(log_dropped_pair, symbol, timeframe, outcome),
         )
 

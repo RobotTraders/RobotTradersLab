@@ -1,4 +1,6 @@
 import logging
+from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -9,10 +11,34 @@ from robottraderslab.bootstrap import (
     report_unavailable_notifiers,
 )
 from robottraderslab.exceptions import BotCriticalError
+from robottraderslab.live import setup_live_logging
+
+LOGGING_HANDLER_GROUP = "robot_traders_lab.logging_handlers"
 
 PLUGIN_FAILURES = pytest.mark.parametrize(
     "failure_class", [ValueError, BotCriticalError], ids=["exception", "critical"]
 )
+
+
+@pytest.fixture
+def configure_logging(
+    tmp_path: Path, closed_root_handlers: None
+) -> Callable[[dict[str, dict]], Path]:
+    """Configure the root logger as a run does and return the log file."""
+
+    def configure(custom_handlers: dict[str, dict]) -> Path:
+        return setup_live_logging(
+            logfile=tmp_path / "run.log",
+            log_name="test",
+            console_level="INFO",
+            file_level="INFO",
+            enable_console=False,
+            enable_file=True,
+            retention_days=1,
+            custom_handlers=custom_handlers,
+        )
+
+    return configure
 
 
 def test_load_notifiers_with_empty_config():
@@ -218,27 +244,45 @@ def test_load_log_handlers_with_empty_config():
     assert load_log_handlers({}, {}) == ({}, {})
 
 
-def test_a_log_occasion_resolves_through_the_logging_handler_group():
-    class FakeHandlerClass:
-        pass
+def test_a_log_occasion_resolves_through_the_logging_handler_group(
+    configure_logging, make_registered_adapter
+):
+    built_settings = []
 
-    with patch(
-        "robottraderslab.bootstrap.notifier_loader.load_class",
-        return_value=FakeHandlerClass,
-    ) as mock_load_class:
-        handlers_config, _ = load_log_handlers(
-            {"discord": {"log": {"webhook_url": "https://discord.test/hook"}}}, {}
-        )
+    def factory(**settings):
+        built_settings.append(settings)
+        return logging.NullHandler()
 
-    mock_load_class.assert_called_once_with(
-        "discord", "robot_traders_lab.logging_handlers"
+    make_registered_adapter(factory, "discord", group=LOGGING_HANDLER_GROUP)
+    handlers_config, _ = load_log_handlers(
+        {"discord": {"log": {"webhook_url": "https://discord.test/hook"}}}, {}
     )
-    assert handlers_config == {
-        "discord": {
-            "()": FakeHandlerClass,
-            "webhook_url": "https://discord.test/hook",
-        }
-    }
+    configure_logging(handlers_config)
+
+    assert built_settings == [{"webhook_url": "https://discord.test/hook"}]
+
+
+def test_a_log_handler_that_cannot_be_built_is_reported_once_logging_is_configured(
+    configure_logging, make_registered_adapter
+):
+    def refuse(**settings):
+        raise TypeError("unexpected keyword argument 'colour'")
+
+    make_registered_adapter(refuse, "discord", group=LOGGING_HANDLER_GROUP)
+    handlers_config, unavailable = load_log_handlers(
+        {"discord": {"log": {"colour": "x"}}}, {}
+    )
+
+    assert unavailable == {}
+
+    logfile = configure_logging(handlers_config)
+    report_unavailable_notifiers(unavailable)
+
+    assert unavailable == {"discord": "unexpected keyword argument 'colour'"}
+    assert (
+        "Running without the `discord` notifier: unexpected keyword argument 'colour'"
+        in logfile.read_text()
+    )
 
 
 def test_a_log_occasion_forwards_level_formatter_and_filters_untouched():
@@ -266,6 +310,49 @@ def test_a_log_occasion_forwards_level_formatter_and_filters_untouched():
     assert handlers_config["discord"]["level"] == "INFO"
     assert handlers_config["discord"]["formatter"] == "default"
     assert handlers_config["discord"]["filters"] == []
+
+
+@pytest.mark.parametrize(
+    "level", ["WARNNING", "warning", 3.5], ids=["typo", "lowercase", "float"]
+)
+def test_a_log_level_the_logging_cannot_read_leaves_the_notifier_out(
+    make_registered_adapter, level
+):
+    make_registered_adapter(
+        lambda **settings: logging.NullHandler(),
+        "discord",
+        "telegram",
+        group=LOGGING_HANDLER_GROUP,
+    )
+
+    handlers, unavailable = load_log_handlers(
+        {
+            "discord": {"log": {"level": level}},
+            "telegram": {"log": {"level": "WARNING"}},
+        },
+        {},
+    )
+
+    assert list(handlers) == ["telegram"]
+    assert list(unavailable) == ["discord"]
+    assert f"`{level}`" in unavailable["discord"]
+    assert "WARNING" in unavailable["discord"]
+
+
+@pytest.mark.parametrize(
+    "level", ["WARNING", "NOTSET", 25], ids=["name", "notset", "int"]
+)
+def test_a_log_level_the_logging_reads_is_forwarded(make_registered_adapter, level):
+    make_registered_adapter(
+        lambda **settings: logging.NullHandler(), "discord", group=LOGGING_HANDLER_GROUP
+    )
+
+    handlers, unavailable = load_log_handlers(
+        {"discord": {"log": {"level": level}}}, {}
+    )
+
+    assert handlers["discord"]["level"] == level
+    assert unavailable == {}
 
 
 def test_load_log_handlers_skips_fills_and_placements():

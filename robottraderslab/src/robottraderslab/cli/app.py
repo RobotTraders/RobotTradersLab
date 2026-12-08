@@ -19,6 +19,7 @@ from robottraderslab.exceptions import (
 )
 from robottraderslab.outdated import OutdatedError
 from robottraderslab.scaffold import (
+    ClaudeSettingsError,
     CrontabError,
     EditedCopiesError,
     ExampleError,
@@ -227,11 +228,11 @@ def main() -> None:
     except BotCriticalError as e:
         _report(logging.CRITICAL, "Critical bot error", e, EX_CONFIG)
     except ExchangeRecoverableError as e:
-        _report(logging.ERROR, "Venue error", e, EX_TEMPFAIL)
+        _report(logging.WARNING, "Venue error", e, EX_TEMPFAIL)
     except ProfileError as e:
-        _report(logging.ERROR, "Profile error", e, EX_CONFIG)
+        _report(logging.CRITICAL, "Profile error", e, EX_CONFIG)
     except Exception as e:
-        _report(logging.ERROR, "Fatal error", e, _EX_CRASH)
+        _report(logging.CRITICAL, "Fatal error", e, _EX_CRASH)
     finally:
         logging.shutdown()
 
@@ -377,15 +378,24 @@ def init(
     the line that runs the project's scheduler every minute; `claude` sets up
     Claude with the engine's agent instructions, `AGENTS.md`, and its skills,
     the instructions as `.claude/rules/robottraderslab.md` and the skills under
-    `.claude/skills/`, leaving `CLAUDE.md` untouched; `agents` writes the same
-    files into `agents/`, for any other agent to copy and rename as it expects.
-    A rerun of `claude` or `agents` replaces the copies with the ones the
-    installed engine ships, and refuses one you edited unless `--force` is given.
+    `.claude/skills/`, leaving `CLAUDE.md` untouched, and makes sure
+    `.claude/settings.json` denies reading `secrets.toml`, adding the rule
+    `Read(secrets.toml)` to `permissions.deny` and keeping everything else in
+    the file; `agents` writes the same instructions and skills into `agents/`,
+    for any other agent to copy and rename as it expects. A rerun of `claude` or
+    `agents` replaces the copies with the ones the installed engine ships, and
+    refuses one you edited unless `--force` is given. After writing the copies,
+    `claude` exits 1 when it cannot edit `.claude/settings.json`, naming the
+    rule it did not add.
     """
     if kind in (_InitKind.AGENTS, _InitKind.CLAUDE):
         if workspace is not None or registry is not None:
             ctx.fail(f"`init {kind}` takes no option but --force")
-        _call_in_project(_INIT_SUBPACKAGES[kind], EditedCopiesError, force=force)
+        _call_in_project(
+            _INIT_SUBPACKAGES[kind],
+            (EditedCopiesError, ClaudeSettingsError),
+            force=force,
+        )
         return
     if force:
         ctx.fail("--force goes with `init claude` or `init agents`")
@@ -592,7 +602,9 @@ def _call(subpackage: str, **arguments: Any) -> int | None:
 
 
 def _call_in_project(
-    subpackage: str, refused: type[Exception], **arguments: Any
+    subpackage: str,
+    refused: type[Exception] | tuple[type[Exception], ...],
+    **arguments: Any,
 ) -> None:
     with _refusing(refused):
         _call(subpackage, project=_project(), **arguments)

@@ -1,14 +1,18 @@
 import asyncio
+import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from pathlib import Path
+from typing import Any
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import pandas as pd
 import pytest
 from live_cycle_helpers import bought as _bought
 from live_cycle_helpers import candles as _candles
+from live_cycle_helpers import logged_at_or_above as _logged_at_or_above
 from live_cycle_helpers import long_position as _long_position
 from live_cycle_helpers import messages_at as _messages_at
 from live_cycle_helpers import (
@@ -40,6 +44,7 @@ from robottraderslab.exchanges import (
     PositionSide,
     PositionSnapshot,
     VenueFill,
+    client_order_id_carrying,
     next_client_order_id,
     tag_of,
 )
@@ -61,9 +66,23 @@ from robottraderslab.strategies import (
     profile_tag,
 )
 from robottraderslab.strategies.futures import RiskRatio, SizingRule
-from robottraderslab_core.engine import carries_this_bot, name_process
+from robottraderslab_core.engine import (
+    FLATTEN_TAG,
+    ReportedOutside,
+    carries_this_bot,
+    name_process,
+)
 from robottraderslab_core.exchanges import OHLCVProviderProtocol, TriggerType
 from robottraderslab_core.ohlcv import TimeframeSnapshot
+
+HAND_OPENED_AT = datetime(2024, 1, 1, 5, tzinfo=UTC)
+HAND_LINE = (
+    "BTC/USDT:USDT: +1 of the venue's position was opened by an order this "
+    "strategy did not place, on 2024-01-01 05:00 UTC; "
+    "`rtlab flatten <bot folder> --external` closes it"
+)
+HAND_HELD = "BTC/USDT:USDT: +1 of the venue's position is held outside this strategy"
+GONE = "BTC/USDT:USDT: the quantity no order of this strategy opened is gone"
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,6 +495,8 @@ def _hold_a_market_nobody_declares(
     rung = Mock(spec=OrderProtocol)
     rung.order_id = "rung-1"
     rung.symbol = symbol
+    rung.kind = OrderType.LIMIT
+    rung.reduce_only = False
     rung.client_order_id = rung_id
     exchange.get_open_orders.return_value = [rung]
     exchange.get_executions_since.return_value = [
@@ -1285,7 +1306,7 @@ def create_tracking_strategy(account):
     return _create_tracking_strategy
 
 
-def test_a_hand_on_the_venue_inside_the_closed_candle_is_warned_about(
+def test_a_fill_outside_the_strategy_is_reported_by_the_cycle_closing_its_candle(
     exchange, create_tracking_strategy, caplog
 ):
     symbol = Symbol.create("BTC/USDT:USDT")
@@ -1300,32 +1321,811 @@ def test_a_hand_on_the_venue_inside_the_closed_candle_is_warned_about(
     with caplog.at_level(logging.INFO):
         asyncio.run(LiveBot(create_tracking_strategy(symbol), ohlcv_provider).run())
 
-    assert _messages_at(caplog, logging.WARNING) == [
+    assert _logged_at_or_above(caplog, logging.WARNING) == [
         "BTC/USDT:USDT: +1 of the venue's position was opened by an order this "
-        "strategy did not place, on 2024-01-01 05:00 UTC"
+        "strategy did not place, on 2024-01-01 05:00 UTC; "
+        "`rtlab flatten <bot folder> --external` closes it"
     ]
+    assert _messages_at(caplog, logging.ERROR) == _logged_at_or_above(
+        caplog, logging.WARNING
+    )
 
 
-def test_a_hand_on_the_venue_before_the_closed_candle_is_only_stated(
-    exchange, create_tracking_strategy, caplog
+async def test_a_hand_on_the_venue_before_the_closed_candle_is_written_once_then_stated(
+    exchange, create_tracking_strategy, report_path, caplog
 ):
     symbol = Symbol.create("BTC/USDT:USDT")
     _hold_a_position_opened_by_hand(
         exchange, symbol, datetime(2023, 12, 30, 5, tzinfo=UTC)
     )
+    strategy = create_tracking_strategy(symbol)
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(strategy, report_path)
+        first_lines = _logged_at_or_above(caplog, logging.WARNING)
+        caplog.clear()
+        await _report_cycle(strategy, report_path)
+
+    assert first_lines == [
+        "BTC/USDT:USDT: +1 of the venue's position was opened by an order this "
+        "strategy did not place, on 2023-12-30 05:00 UTC; "
+        "`rtlab flatten <bot folder> --external` closes it"
+    ]
+    assert _logged_at_or_above(caplog, logging.WARNING) == []
+    assert HAND_HELD in _messages_at(caplog, logging.INFO)
+
+
+@pytest.fixture
+def create_tracking_strategy_on(
+    account: FuturesAccount,
+) -> Callable[[list[tuple[Symbol, TimeFrame]]], StrategyProtocol]:
+    def _create_tracking_strategy_on(
+        series: list[tuple[Symbol, TimeFrame]],
+    ) -> StrategyProtocol:
+        tracked = Symbol.create("BTC/USDT:USDT")
+        tracking_id = TrackingId(f"{tracked}@2h#alpha")
+
+        class Strategy(StrategyProtocol):
+            market_type = "futures"
+
+            async def setup(self, requirements):
+                for symbol, timeframe in series:
+                    requirements.ohlcv.add(symbol, timeframe)
+                requirements.account.add(account, symbols=[tracked])
+                requirements.tracker.add(
+                    account=account,
+                    symbols={tracking_id: tracked},
+                    tags={tracking_id: profile_tag("2h", "alpha")},
+                )
+
+            def generate_trading_signals(self, ohlcvs):
+                pass
+
+            def book_trading_actions(
+                self, ohlcvs, snapshots, timestamp, bookkeeper, triggered_timeframes
+            ):
+                pass
+
+        return Strategy()
+
+    return _create_tracking_strategy_on
+
+
+async def test_a_fill_outside_the_strategy_is_reported_once_across_2h_and_4h(
+    exchange, create_tracking_strategy_on, report_path, caplog
+):
+    symbol = Symbol.create("BTC/USDT:USDT")
+    _hold_a_position_opened_by_hand(
+        exchange, symbol, datetime(2024, 1, 1, 5, 19, tzinfo=UTC)
+    )
+    strategy = create_tracking_strategy_on(
+        [(symbol, "2h"), (Symbol.create("ETH/USDT:USDT"), "4h")]
+    )
+
+    with caplog.at_level(logging.INFO):
+        await LiveBot(
+            strategy,
+            _provider_of(
+                {
+                    "2h": ["2024-01-01 02:00", "2024-01-01 04:00"],
+                    "4h": ["2023-12-31 20:00", "2024-01-01 00:00"],
+                }
+            ),
+            clock=lambda: datetime(2024, 1, 1, 6, 0, 5, tzinfo=UTC),
+            reported_file=report_path,
+        ).run()
+        await LiveBot(
+            strategy,
+            _provider_of(
+                {
+                    "2h": ["2024-01-01 04:00", "2024-01-01 06:00"],
+                    "4h": ["2024-01-01 00:00", "2024-01-01 04:00"],
+                }
+            ),
+            clock=lambda: datetime(2024, 1, 1, 8, 0, 5, tzinfo=UTC),
+            reported_file=report_path,
+        ).run()
+
+    assert _logged_at_or_above(caplog, logging.WARNING) == [
+        "BTC/USDT:USDT: +1 of the venue's position was opened by an order this "
+        "strategy did not place, on 2024-01-01 05:19 UTC; "
+        "`rtlab flatten <bot folder> --external` closes it"
+    ]
+    assert _messages_at(caplog, logging.ERROR) == _logged_at_or_above(
+        caplog, logging.WARNING
+    )
+    assert (
+        "BTC/USDT:USDT: +1 of the venue's position is held outside this strategy"
+        in _messages_at(caplog, logging.INFO)
+    )
+
+
+async def test_a_fill_outside_the_strategy_is_reported_once_across_3h_and_4h(
+    exchange, create_tracking_strategy_on, report_path, caplog
+):
+    symbol = Symbol.create("BTC/USDT:USDT")
+    _hold_a_position_opened_by_hand(
+        exchange, symbol, datetime(2024, 1, 1, 2, 30, tzinfo=UTC)
+    )
+    strategy = create_tracking_strategy_on([(symbol, "3h"), (symbol, "4h")])
+
+    with caplog.at_level(logging.INFO):
+        await LiveBot(
+            strategy,
+            _provider_of(
+                {
+                    "3h": ["2023-12-31 21:00", "2024-01-01 00:00"],
+                    "4h": ["2023-12-31 16:00", "2023-12-31 20:00"],
+                }
+            ),
+            clock=lambda: datetime(2024, 1, 1, 3, 0, 5, tzinfo=UTC),
+            reported_file=report_path,
+        ).run()
+        await LiveBot(
+            strategy,
+            _provider_of(
+                {
+                    "3h": ["2023-12-31 21:00", "2024-01-01 00:00"],
+                    "4h": ["2023-12-31 20:00", "2024-01-01 00:00"],
+                }
+            ),
+            clock=lambda: datetime(2024, 1, 1, 4, 0, 5, tzinfo=UTC),
+            reported_file=report_path,
+        ).run()
+
+    assert _logged_at_or_above(caplog, logging.WARNING) == [
+        "BTC/USDT:USDT: +1 of the venue's position was opened by an order this "
+        "strategy did not place, on 2024-01-01 02:30 UTC; "
+        "`rtlab flatten <bot folder> --external` closes it"
+    ]
+
+
+async def test_the_booked_fills_are_read_from_the_earliest_open_of_the_closed_candles(
+    account, exchange
+):
+    tracked = Symbol.create("BTC/USDT:USDT")
+    exchange.get_executions_since.return_value = []
+
+    async def notify(order_fill: OrderFill) -> None:
+        pass
+
+    class Strategy(StrategyProtocol):
+        market_type = "futures"
+
+        async def setup(self, requirements):
+            requirements.ohlcv.add(tracked, "2h")
+            requirements.ohlcv.add(Symbol.create("ETH/USDT:USDT"), "4h")
+            requirements.account.add(account, symbols=[tracked])
+
+        def generate_trading_signals(self, ohlcvs):
+            pass
+
+        def book_trading_actions(
+            self, ohlcvs, snapshots, timestamp, bookkeeper, triggered_timeframes
+        ):
+            bookkeeper.add(account.long_entry(tracked, 1.0).build())
+
+    await LiveBot(
+        Strategy(),
+        _provider_of(
+            {
+                "2h": ["2024-01-01 04:00", "2024-01-01 06:00"],
+                "4h": ["2024-01-01 00:00", "2024-01-01 04:00"],
+            }
+        ),
+        clock=lambda: datetime(2024, 1, 1, 8, 0, 5, tzinfo=UTC),
+        on_fill=[notify],
+    ).run()
+
+    assert (
+        call(datetime(2024, 1, 1, 4, tzinfo=UTC), [tracked])
+        in exchange.get_executions_since.await_args_list
+    )
+
+
+@pytest.fixture
+def report_path(tmp_path: Path) -> Path:
+    return tmp_path / ".rtlab" / "bot.reported.json"
+
+
+@pytest.fixture
+def hand_held_strategy(
+    exchange: Mock, create_tracking_strategy: Callable[[Symbol], StrategyProtocol]
+) -> StrategyProtocol:
+    symbol = Symbol.create("BTC/USDT:USDT")
+    _hold_a_position_opened_by_hand(exchange, symbol, HAND_OPENED_AT)
+    return create_tracking_strategy(symbol)
+
+
+@pytest.fixture
+def report_file_seen_at_each_error(report_path: Path) -> Iterator[list[bool]]:
+    seen: list[bool] = []
+    handler = _RecordingFileAtError(report_path, seen)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    yield seen
+    root.removeHandler(handler)
+
+
+async def test_a_first_cycle_with_nothing_outside_keeps_the_symbol_at_nothing(
+    exchange, create_tracking_strategy, account, report_path, caplog
+):
+    exchange.get_executions_since.return_value = []
+
+    with caplog.at_level(logging.DEBUG):
+        await _report_cycle(
+            create_tracking_strategy(Symbol.create("BTC/USDT:USDT")), report_path
+        )
+
+    assert json.loads(report_path.read_text()) == {
+        "version": 1,
+        "accounts": {account.name: {"BTC/USDT:USDT": {"steps": 0, "fills": {}}}},
+    }
+    assert _logged_at_or_above(caplog, logging.WARNING) == []
+    assert (
+        f"Nothing reported yet of the quantities held outside the strategy at "
+        f"`{report_path}`" in _messages_at(caplog, logging.DEBUG)
+    )
+
+
+async def test_a_quantity_outside_with_no_report_file_is_written_at_error_and_kept(
+    hand_held_strategy, account, report_path, caplog
+):
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE]
+    assert json.loads(report_path.read_text()) == _hand_report(account.name)
+
+
+async def test_a_restart_states_it_at_info_and_writes_nothing(
+    hand_held_strategy, report_path
+):
+    await _report_cycle(hand_held_strategy, report_path)
+    written = report_path.stat().st_mtime_ns
+
+    await _report_cycle(hand_held_strategy, report_path)
+
+    assert report_path.stat().st_mtime_ns == written
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        '{"version": 0, "accounts": {}}',
+        '{"version": 2, "accounts": {}}',
+        '{"version": 1, "accounts": {"Mock": {"BTC/USDT:USDT": {"steps": "a"}}}}',
+    ],
+    ids=["unreadable", "earlier-version", "later-version", "malformed-entry"],
+)
+async def test_an_unusable_report_file_reports_again_and_is_rewritten(
+    hand_held_strategy, account, report_path, caplog, content
+):
+    report_path.parent.mkdir()
+    report_path.write_text(content)
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    warnings = _messages_at(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert str(report_path) in warnings[0]
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE]
+    assert json.loads(report_path.read_text()) == _hand_report(account.name)
+
+
+async def test_a_report_file_that_cannot_be_written_reports_again_next_cycle(
+    hand_held_strategy, report_path, caplog
+):
+    report_path.mkdir(parents=True)
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+        await _report_cycle(hand_held_strategy, report_path)
+
+    errors = _messages_at(caplog, logging.ERROR)
+    assert errors.count(HAND_LINE) == 2
+    cannot_keep = (
+        "Cannot keep what was reported of the quantities held outside the "
+        f"strategy `{report_path}`, so the next cycle reports them again: "
+    )
+    assert sum(error.startswith(cannot_keep) for error in errors) == 2
+
+
+async def test_the_line_is_written_before_the_report_file(
+    hand_held_strategy, report_path, report_file_seen_at_each_error
+):
+    await _report_cycle(hand_held_strategy, report_path)
+
+    assert report_file_seen_at_each_error == [False]
+    assert report_path.exists()
+
+
+async def test_a_report_of_an_account_no_longer_declared_is_dropped(
+    hand_held_strategy, account, report_path, caplog
+):
+    report_path.parent.mkdir()
+    report_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "accounts": {
+                    "gone": {
+                        "ETH/USDT:USDT": {
+                            "steps": 5,
+                            "fills": {"e9": "2023-12-31T00:00:00+00:00"},
+                        }
+                    }
+                },
+            }
+        )
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert json.loads(report_path.read_text()) == _hand_report(account.name)
+    assert (
+        "ETH/USDT:USDT on account gone: what was reported of it is dropped, since "
+        "the strategy no longer declares it" in _messages_at(caplog, logging.DEBUG)
+    )
+
+
+async def test_each_account_keeps_its_own_report(
+    exchange, account, make_live_venue, report_path, caplog
+):
+    symbol = Symbol.create("BTC/USDT:USDT")
+    _hold_a_position_opened_by_hand(exchange, symbol, HAND_OPENED_AT)
+    spare_venue = make_live_venue()
+    _hold_a_position_opened_by_hand(spare_venue, symbol, HAND_OPENED_AT)
+    spare = FuturesAccount(spare_venue, name="spare")
+    alpha = TrackingId("BTC/USDT:USDT@1d#alpha")
+    beta = TrackingId("BTC/USDT:USDT@1d#beta")
+
+    class Strategy(StrategyProtocol):
+        market_type = "futures"
+
+        async def setup(self, requirements):
+            requirements.ohlcv.add(symbol, "1d")
+            requirements.account.add(account, symbols=[symbol])
+            requirements.account.add(spare, symbols=[symbol])
+            requirements.tracker.add(
+                account=account,
+                symbols={alpha: symbol},
+                tags={alpha: profile_tag("1d", "alpha")},
+            )
+            requirements.tracker.add(
+                account=spare,
+                symbols={beta: symbol},
+                tags={beta: profile_tag("1d", "beta")},
+            )
+
+        def generate_trading_signals(self, ohlcvs):
+            pass
+
+        def book_trading_actions(
+            self, ohlcvs, snapshots, timestamp, bookkeeper, triggered_timeframes
+        ):
+            pass
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(Strategy(), report_path)
+
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE, HAND_LINE]
+    assert json.loads(report_path.read_text())["accounts"] == {
+        **_hand_report(account.name)["accounts"],
+        **_hand_report("spare")["accounts"],
+    }
+
+
+async def test_two_trackers_of_one_account_keep_their_symbols_together(
+    exchange, account, report_path, caplog
+):
+    btc = Symbol.create("BTC/USDT:USDT")
+    eth = Symbol.create("ETH/USDT:USDT")
+    _hold_a_position_opened_by_hand(exchange, btc, HAND_OPENED_AT)
+    exchange.get_open_positions.return_value = {
+        **exchange.get_open_positions.return_value,
+        eth: _long_position(eth, 2.0),
+    }
+    exchange.get_executions_since.return_value = [
+        *exchange.get_executions_since.return_value,
+        Execution(
+            execution_id="by-hand-eth",
+            order_id="by-hand-eth",
+            symbol=eth,
+            side=OrderSide.BUY,
+            price=100.0,
+            quantity=2.0,
+            timestamp=HAND_OPENED_AT,
+        ),
+    ]
+    alpha = TrackingId("BTC/USDT:USDT@1d#alpha")
+    beta = TrackingId("ETH/USDT:USDT@1d#beta")
+
+    class Strategy(StrategyProtocol):
+        market_type = "futures"
+
+        async def setup(self, requirements):
+            requirements.ohlcv.add(btc, "1d")
+            requirements.account.add(account, symbols=[btc, eth])
+            requirements.tracker.add(
+                account=account,
+                symbols={alpha: btc},
+                tags={alpha: profile_tag("1d", "alpha")},
+            )
+            requirements.tracker.add(
+                account=account,
+                symbols={beta: eth},
+                tags={beta: profile_tag("1d", "beta")},
+            )
+
+        def generate_trading_signals(self, ohlcvs):
+            pass
+
+        def book_trading_actions(
+            self, ohlcvs, snapshots, timestamp, bookkeeper, triggered_timeframes
+        ):
+            pass
+
+    await _report_cycle(Strategy(), report_path)
+
+    assert json.loads(report_path.read_text())["accounts"][account.name] == {
+        "BTC/USDT:USDT": {
+            "steps": 100000000,
+            "fills": {"by-hand-1": "2024-01-01T05:00:00+00:00"},
+        },
+        "ETH/USDT:USDT": {
+            "steps": 200000000,
+            "fills": {"by-hand-eth": "2024-01-01T05:00:00+00:00"},
+        },
+    }
+
+
+async def test_a_strategy_tracking_nothing_reads_no_report(
+    exchange, create_undeclared_fill_strategy, report_path, caplog
+):
+    _hold_a_position_opened_by_hand(
+        exchange, Symbol.create("BTC/USDT:USDT"), HAND_OPENED_AT
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        await _report_cycle(
+            create_undeclared_fill_strategy(Symbol.create("BTC/USDT:USDT")),
+            report_path,
+        )
+
+    assert not report_path.exists()
+    assert not any("Nothing reported yet" in message for message in caplog.messages)
+
+
+async def test_a_renamed_account_reports_its_quantity_again(
+    hand_held_strategy, account, report_path, caplog
+):
+    report_path.parent.mkdir()
+    report_path.write_text(json.dumps(_hand_report("renamed-away")))
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE]
+    assert json.loads(report_path.read_text()) == _hand_report(account.name)
+
+
+async def test_a_report_file_another_process_holds_open_is_kept_and_reported_again(
+    exchange, hand_held_strategy, account, report_path, caplog, monkeypatch
+):
+    await _report_cycle(hand_held_strategy, report_path)
+    _sell_the_hands_quantity_back(exchange)
+    caplog.clear()
+
+    def refuse(self: Path, target: Path) -> Path:
+        raise PermissionError("held open by another process")
+
+    with caplog.at_level(logging.INFO):
+        monkeypatch.setattr(Path, "replace", refuse)
+        await _report_cycle(hand_held_strategy, report_path)
+        monkeypatch.undo()
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _messages_at(caplog, logging.WARNING) == [GONE, GONE]
+    assert len(_messages_at(caplog, logging.ERROR)) == 1
+    assert json.loads(report_path.read_text())["accounts"][account.name] == {
+        "BTC/USDT:USDT": {
+            "steps": 0,
+            "fills": {
+                "by-hand-1": "2024-01-01T05:00:00+00:00",
+                "by-hand-2": "2024-01-01T06:00:00+00:00",
+            },
+        }
+    }
+
+
+async def test_a_dry_run_reads_the_reports_and_writes_none(
+    exchange, hand_held_strategy, report_path, caplog
+):
+    await _report_cycle(hand_held_strategy, report_path)
+    written = report_path.read_text()
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path, dry_run=True)
+        lines_of_the_dry_run = _logged_at_or_above(caplog, logging.INFO)
+        _sell_the_hands_quantity_back(exchange)
+        await _report_cycle(hand_held_strategy, report_path, dry_run=True)
+
+    assert HAND_HELD in lines_of_the_dry_run
+    assert HAND_LINE not in lines_of_the_dry_run
+    assert report_path.read_text() == written
+
+
+async def test_a_flatten_between_two_cycles_is_reported_gone(
+    exchange, hand_held_strategy, account, report_path, caplog
+):
+    await _report_cycle(hand_held_strategy, report_path)
+    _sell_the_hands_quantity_back(
+        exchange, client_order_id=client_order_id_carrying(FLATTEN_TAG)
+    )
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _logged_at_or_above(caplog, logging.WARNING) == [GONE]
+    assert json.loads(report_path.read_text())["accounts"][account.name] == {
+        "BTC/USDT:USDT": {
+            "steps": 0,
+            "fills": {
+                "by-hand-1": "2024-01-01T05:00:00+00:00",
+                "by-hand-2": "2024-01-01T06:00:00+00:00",
+            },
+        }
+    }
+
+
+async def test_a_round_trip_between_two_cycles_is_reported_gone(
+    exchange, hand_held_strategy, account, report_path, caplog
+):
+    report_path.parent.mkdir()
+    report_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "accounts": {
+                    account.name: {"BTC/USDT:USDT": {"steps": 0, "fills": {}}}
+                },
+            }
+        )
+    )
+    _sell_the_hands_quantity_back(exchange)
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _logged_at_or_above(caplog, logging.WARNING) == [GONE]
+    assert json.loads(report_path.read_text())["accounts"][account.name] == {
+        "BTC/USDT:USDT": {
+            "steps": 0,
+            "fills": {
+                "by-hand-1": "2024-01-01T05:00:00+00:00",
+                "by-hand-2": "2024-01-01T06:00:00+00:00",
+            },
+        }
+    }
+
+
+async def test_a_round_trip_read_with_no_report_file_is_kept_without_a_line(
+    exchange, hand_held_strategy, account, report_path, caplog
+):
+    _sell_the_hands_quantity_back(exchange)
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _logged_at_or_above(caplog, logging.WARNING) == []
+    assert json.loads(report_path.read_text())["accounts"][account.name] == {
+        "BTC/USDT:USDT": {
+            "steps": 0,
+            "fills": {
+                "by-hand-1": "2024-01-01T05:00:00+00:00",
+                "by-hand-2": "2024-01-01T06:00:00+00:00",
+            },
+        }
+    }
+
+
+async def test_a_bot_with_no_folder_writes_the_line_once_in_one_process(
+    hand_held_strategy, caplog
+):
+    kept_reports: dict[str, dict[str, ReportedOutside]] = {}
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle_kept_in_process(hand_held_strategy, kept_reports)
+        first_lines = _logged_at_or_above(caplog, logging.WARNING)
+        caplog.clear()
+        await _report_cycle_kept_in_process(hand_held_strategy, kept_reports)
+
+    assert first_lines == [HAND_LINE]
+    assert _logged_at_or_above(caplog, logging.WARNING) == []
+    assert HAND_HELD in _messages_at(caplog, logging.INFO)
+
+
+async def test_an_opened_line_whose_report_was_lost_is_followed_by_the_gone_line(
+    exchange, hand_held_strategy, report_path, caplog
+):
+    await _report_cycle(hand_held_strategy, report_path)
+    report_path.write_text("corrupted after the opened line")
+    _sell_the_hands_quantity_back(exchange)
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _messages_at(caplog, logging.WARNING)[-1] == GONE
+
+
+async def test_a_dry_run_of_a_bot_with_no_folder_keeps_nothing_for_its_cycle(
+    hand_held_strategy, caplog
+):
+    kept_reports: dict[str, dict[str, ReportedOutside]] = {}
+    await _report_cycle_kept_in_process(hand_held_strategy, kept_reports, dry_run=True)
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle_kept_in_process(hand_held_strategy, kept_reports)
+
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE]
+
+
+async def test_an_account_no_longer_declared_leaves_the_reports_kept_in_process(
+    hand_held_strategy,
+):
+    kept_reports: dict[str, dict[str, ReportedOutside]] = {
+        "gone": {"ETH/USDT:USDT": ReportedOutside(steps=500000000)}
+    }
+
+    await _report_cycle_kept_in_process(hand_held_strategy, kept_reports)
+
+    assert "gone" not in kept_reports
+
+
+async def test_a_bot_keeping_no_report_writes_no_gone_line_for_a_round_trip(
+    exchange, hand_held_strategy, caplog
+):
+    _sell_the_hands_quantity_back(exchange)
     ohlcv_provider = Mock(spec=OHLCVProviderProtocol)
     ohlcv_provider.fetch_ohlcv.return_value = _candles(
         ["2023-12-30", "2023-12-31", "2024-01-01"]
     )
 
     with caplog.at_level(logging.INFO):
-        asyncio.run(LiveBot(create_tracking_strategy(symbol), ohlcv_provider).run())
+        await LiveBot(hand_held_strategy, ohlcv_provider).run()
 
-    assert _messages_at(caplog, logging.WARNING) == []
-    assert (
-        "BTC/USDT:USDT: +1 of the venue's position is held outside this strategy"
-        in _messages_at(caplog, logging.INFO)
+    assert _logged_at_or_above(caplog, logging.WARNING) == []
+
+
+async def test_a_failed_settlement_writes_no_report(
+    exchange, hand_held_strategy, report_path, caplog
+):
+    hand_fills = exchange.get_executions_since.return_value
+    exchange.get_executions_since.side_effect = [
+        [],
+        ExchangeRecoverableError("the venue refuses the read"),
+    ]
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+        reported_by_the_failed_cycle = report_path.exists()
+        lines_of_the_failed_cycle = _logged_at_or_above(caplog, logging.ERROR)
+        exchange.get_executions_since.side_effect = None
+        exchange.get_executions_since.return_value = hand_fills
+        caplog.clear()
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert not reported_by_the_failed_cycle
+    assert lines_of_the_failed_cycle == [
+        "Tracked position settlement failed, skipping cycle: the venue refuses the read"
+    ]
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE]
+
+
+async def test_a_cycle_ending_before_the_settlement_leaves_the_fill_to_the_next(
+    exchange, hand_held_strategy, report_path, caplog
+):
+    held = exchange.get_open_positions.return_value
+    exchange.get_open_positions.side_effect = ExchangeRecoverableError(
+        "the venue refuses the read"
     )
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+        lines_of_the_cycle_ending_early = _logged_at_or_above(caplog, logging.ERROR)
+        exchange.get_open_positions.side_effect = None
+        exchange.get_open_positions.return_value = held
+        caplog.clear()
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert lines_of_the_cycle_ending_early == [
+        "Account state fetch failed, skipping cycle: the venue refuses the read"
+    ]
+    assert _messages_at(caplog, logging.ERROR) == [HAND_LINE]
+
+
+async def test_a_fill_the_venue_publishes_after_the_read_is_written_by_the_next_cycle(
+    exchange, hand_held_strategy, report_path, caplog
+):
+    hand_fills = exchange.get_executions_since.return_value
+    exchange.get_executions_since.return_value = []
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+        lines_before_it_is_published = _logged_at_or_above(caplog, logging.WARNING)
+        exchange.get_executions_since.return_value = hand_fills
+        caplog.clear()
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert lines_before_it_is_published == []
+    assert _logged_at_or_above(caplog, logging.WARNING) == [HAND_LINE]
+
+
+async def test_a_symbol_left_unattributed_keeps_its_report(
+    exchange, hand_held_strategy, account, report_path, caplog
+):
+    report_path.parent.mkdir()
+    report_path.write_text(json.dumps(_hand_report(account.name)))
+    exchange.get_executions_since.return_value = []
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(hand_held_strategy, report_path)
+
+    assert _logged_at_or_above(caplog, logging.WARNING) == []
+    kept = _hand_report(account.name)
+    kept["accounts"][account.name]["BTC/USDT:USDT"]["unattributed"] = True
+    assert json.loads(report_path.read_text()) == kept
+
+
+async def test_an_internal_error_in_the_report_leaves_the_booking_and_the_file(
+    account, exchange, report_path, caplog, monkeypatch
+):
+    symbol = Symbol.create("BTC/USDT:USDT")
+    _hold_a_position_opened_by_hand(exchange, symbol, HAND_OPENED_AT)
+    tracking_id = TrackingId("BTC/USDT:USDT@1d#alpha")
+
+    class Strategy(StrategyProtocol):
+        market_type = "futures"
+
+        async def setup(self, requirements):
+            requirements.ohlcv.add(symbol, "1d")
+            requirements.account.add(account, symbols=[symbol])
+            requirements.tracker.add(
+                account=account,
+                symbols={tracking_id: symbol},
+                tags={tracking_id: profile_tag("1d", "alpha")},
+            )
+
+        def generate_trading_signals(self, ohlcvs):
+            pass
+
+        def book_trading_actions(
+            self, ohlcvs, snapshots, timestamp, bookkeeper, triggered_timeframes
+        ):
+            bookkeeper.add(account.long_entry(symbol, 1.0).build())
+
+    def break_the_read(self: Path) -> str:
+        raise RuntimeError("report broke")
+
+    monkeypatch.setattr(Path, "read_text", break_the_read)
+
+    with caplog.at_level(logging.INFO):
+        await _report_cycle(Strategy(), report_path)
+
+    assert (
+        "Internal error reporting the quantities held outside the strategy: "
+        "report broke" in _messages_at(caplog, logging.ERROR)
+    )
+    exchange.place_market_order.assert_awaited_once()
+    assert not report_path.exists()
 
 
 def _hold_a_position_opened_by_hand(
@@ -2096,7 +2896,10 @@ def test_an_exit_over_the_position_is_sent_reduce_only_with_its_surplus_after_it
             account.long_exit(symbol, 3.0, reduce_only=False).build()
         ),
     )
-    exchange.get_open_positions.return_value = {symbol: _long_position(symbol, 2.0)}
+    exchange.get_open_positions.side_effect = [
+        {symbol: _long_position(symbol, 2.0)},
+        {},
+    ]
     exchange.place_market_order.return_value = PlacedOrder(order_id="sent")
 
     _run_one_cycle(strategy)
@@ -2484,15 +3287,15 @@ def test_the_profile_on_an_unlisted_symbol_is_reported_with_the_symbol_and_the_m
         asyncio.run(create_listing_livebot().run())
 
     reports = [
-        record.getMessage()
-        for record in caplog.records
-        if TAO_NOT_LISTED in record.getMessage()
+        record for record in caplog.records if TAO_NOT_LISTED in record.getMessage()
     ]
     assert len(reports) == 1
-    assert reports[0].startswith("TAO/USDT:USDT@1d: its profiles sit out this cycle")
-    assert [
-        record for record in caplog.records if record.levelno >= logging.ERROR
-    ] == []
+    assert (
+        reports[0]
+        .getMessage()
+        .startswith("TAO/USDT:USDT@1d: its profiles sit out this cycle")
+    )
+    assert reports[0].levelno == logging.ERROR
 
 
 def test_a_leverage_target_on_an_unlisted_symbol_is_left_unset(
@@ -2583,7 +3386,8 @@ def test_a_refused_profile_is_named_by_one_error_line(create_refusing_livebot, c
 
     assert [record.getMessage() for record in caplog.records] == [
         "Strategy: profile 1 (ETH/USDT:USDT 1d): this configuration is refused; "
-        "this profile sits out the run"
+        "this profile sits out the run; "
+        "correct its section in `bot.toml`"
     ]
 
 
@@ -2823,3 +3627,80 @@ def _hold_short_once(
         return next(reads, {})
 
     exchange.get_open_positions.side_effect = get_open_positions
+
+
+def _provider_of(timestamps_by_timeframe: dict[TimeFrame, list[str]]) -> Mock:
+    provider = Mock(spec=OHLCVProviderProtocol)
+    provider.fetch_ohlcv.side_effect = lambda _, timeframe: _candles(
+        timestamps_by_timeframe[timeframe]
+    )
+    return provider
+
+
+class _RecordingFileAtError(logging.Handler):
+    def __init__(self, path: Path, seen: list[bool]) -> None:
+        super().__init__(logging.ERROR)
+        self._path = path
+        self._seen = seen
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._seen.append(self._path.exists())
+
+
+async def _report_cycle(
+    strategy: StrategyProtocol, report_path: Path, **livebot_options: Any
+) -> None:
+    ohlcv_provider = Mock(spec=OHLCVProviderProtocol)
+    ohlcv_provider.fetch_ohlcv.return_value = _candles(
+        ["2023-12-30", "2023-12-31", "2024-01-01"]
+    )
+    await LiveBot(
+        strategy, ohlcv_provider, reported_file=report_path, **livebot_options
+    ).run()
+
+
+async def _report_cycle_kept_in_process(
+    strategy: StrategyProtocol,
+    kept_reports: dict[str, dict[str, ReportedOutside]],
+    **livebot_options: Any,
+) -> None:
+    ohlcv_provider = Mock(spec=OHLCVProviderProtocol)
+    ohlcv_provider.fetch_ohlcv.return_value = _candles(
+        ["2023-12-30", "2023-12-31", "2024-01-01"]
+    )
+    await LiveBot(
+        strategy, ohlcv_provider, kept_reports=kept_reports, **livebot_options
+    ).run()
+
+
+def _hand_report(account_name: str) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "accounts": {
+            account_name: {
+                "BTC/USDT:USDT": {
+                    "steps": 100000000,
+                    "fills": {"by-hand-1": "2024-01-01T05:00:00+00:00"},
+                }
+            }
+        },
+    }
+
+
+def _sell_the_hands_quantity_back(
+    exchange: Mock, client_order_id: str | None = None
+) -> None:
+    exchange.get_open_positions.return_value = {}
+    exchange.get_executions_since.return_value = [
+        *exchange.get_executions_since.return_value,
+        Execution(
+            execution_id="by-hand-2",
+            order_id="by-hand-2",
+            symbol=Symbol.create("BTC/USDT:USDT"),
+            side=OrderSide.SELL,
+            price=100.0,
+            quantity=1.0,
+            timestamp=datetime(2024, 1, 1, 6, tzinfo=UTC),
+            client_order_id=client_order_id,
+        ),
+    ]

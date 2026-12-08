@@ -114,7 +114,8 @@ def test_a_valid_bot_passes_and_sends_nothing(
             (section(BTC, refused=True), section(ETH, fail="booking")),
             [
                 f"{BTC}: LiveProbe: profile 1 ({BTC} 1d): this section is refused; "
-                "this profile sits out the run",
+                "this profile sits out the run; "
+                "correct its section in `bot.toml`",
                 f"{ETH}: Profile {ETH}@1d sat out this candle: "
                 "the booking slot raised ValueError: boom",
             ],

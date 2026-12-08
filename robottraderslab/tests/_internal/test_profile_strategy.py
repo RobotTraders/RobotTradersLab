@@ -760,7 +760,8 @@ class TestRefusedProfile:
             (
                 logging.ERROR,
                 "_CrossingStrategy: profile 1 (ETH/USDT:USDT 1h): fast (50) must be "
-                "below slow (30); this profile sits out the run",
+                "below slow (30); this profile sits out the run; "
+                "correct its section in `bot.toml`",
             )
         ]
 
@@ -841,7 +842,8 @@ class TestRefusedProfile:
         (error_record,) = (r for r in caplog.records if r.levelno == logging.ERROR)
         assert error_record.getMessage() == (
             f"_ProbeStrategy: profile 2 (ETH/USDT:USDT 1h): {reason}; "
-            "this profile sits out the run"
+            "this profile sits out the run; "
+            "correct its section in `bot.toml`"
         )
 
     def test_a_backtest_names_a_reason_that_has_no_key_alone(self):
@@ -887,9 +889,11 @@ class TestRefusedProfile:
         assert sitting_out_symbols(strategy) == {Symbol.create("BTC/USDT:USDT")}
         assert [record.getMessage() for record in caplog.records] == [
             "_CrossingStrategy: profile 2 (BTC/USDT:USDT 1h): fast (50) must be "
-            "below slow (30); this profile sits out the run",
+            "below slow (30); this profile sits out the run; "
+            "correct its section in `bot.toml`",
             "_CrossingStrategy: profile 1 (BTC/USDT:USDT 4h): left out of the run "
-            "with profile 2, which was refused on the same symbol",
+            "with profile 2, which was refused on the same symbol; "
+            "correct that profile's section in `bot.toml`",
         ]
 
     def test_live_with_every_profile_on_a_refused_symbol_stops(self):

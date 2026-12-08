@@ -7,9 +7,12 @@ from unittest.mock import Mock, patch
 import pytest
 
 import robottraderslab.backtester.command
+from robottraderslab.backtester.backtest_logging import setup_backtest_logging
 from robottraderslab.backtester.command import main
 from robottraderslab.bootstrap import BotConfig
 from robottraderslab.exceptions import BotCriticalError, ExchangeCriticalError
+
+LOGGING_HANDLER_GROUP = "robot_traders_lab.logging_handlers"
 
 DECLARED = {
     "name": "test-bot",
@@ -193,6 +196,46 @@ def test_a_log_notifier_secret_is_resolved_before_logging_setup(
 
     custom_handlers = setup_logging.call_args.kwargs["custom_handlers"]
     assert custom_handlers["discord"]["webhook_url"] == "https://from-secret"
+
+
+@pytest.mark.parametrize(
+    ("refused_setting", "named_in_the_reason"),
+    [({"colour": "x"}, "colour"), ({"level": "WARNNING"}, "WARNNING")],
+    ids=["unknown_key", "unreadable_level"],
+)
+def test_a_log_handler_that_cannot_be_built_leaves_the_notifier_out(
+    read_bot_config,
+    setup_logging,
+    run_backtest,
+    make_registered_adapter,
+    closed_root_handlers,
+    bot_folder,
+    refused_setting,
+    named_in_the_reason,
+):
+    def make_handler(channel: str) -> logging.Handler:
+        return logging.NullHandler()
+
+    make_registered_adapter(make_handler, "recorder", group=LOGGING_HANDLER_GROUP)
+    declared = {
+        **DECLARED,
+        "config_dir": bot_folder,
+        "backtest": {
+            **DECLARED["backtest"],
+            "notifier": {
+                "recorder": {"log": {"channel": "ops", **refused_setting}},
+            },
+        },
+    }
+    read_bot_config.return_value = BotConfig.model_validate(declared)
+    setup_logging.side_effect = setup_backtest_logging
+    logfile = bot_folder / "run.log"
+
+    _run(bot_folder, logfile_override=logfile)
+
+    run_backtest.assert_called_once()
+    assert "Running without the `recorder` notifier" in logfile.read_text()
+    assert named_in_the_reason in logfile.read_text()
 
 
 def test_no_save_saves_nothing(analyser, bot_folder):

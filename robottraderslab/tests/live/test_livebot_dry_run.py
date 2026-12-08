@@ -292,24 +292,29 @@ class TestWhatItReturns:
         assert outcomes(failures) == [(BTC, recoverable)]
 
     @pytest.mark.parametrize(
-        ("error", "sentence"),
+        ("error", "sentence", "recoverable"),
         [
-            (ExchangeRecoverableError(MESSAGE), f"{ETH}@1d: skipping this cycle: boom"),
+            (
+                ExchangeRecoverableError(MESSAGE),
+                f"{ETH}@1d: skipping this cycle: boom",
+                True,
+            ),
             (
                 SymbolNotListedError(MESSAGE),
                 f"{ETH}@1d: its profiles sit out this cycle: boom",
+                False,
             ),
         ],
         ids=["a venue that did not answer", "a symbol the venue does not list"],
     )
-    async def test_a_pair_the_fetch_dropped_is_a_recoverable_failure_of_its_symbol(
-        self, account, error, sentence
+    async def test_a_pair_the_fetch_dropped_is_a_failure_of_its_symbol(
+        self, account, error, sentence, recoverable
     ):
         strategy = btc_and_eth_probe(account)
 
         failures = await dry_run(strategy, make_provider({ETH: error}))
 
-        assert failures == [DryRunFailure(ETH, sentence, recoverable=True)]
+        assert failures == [DryRunFailure(ETH, sentence, recoverable)]
         assert BTC in [call.symbol for call in strategy.booked]
 
     @pytest.mark.parametrize("slot", ["signals", "booking"])
@@ -340,7 +345,7 @@ class TestWhatItReturns:
 
         failures = await dry_run(strategy, provider)
 
-        assert outcomes(failures) == [(BTC, True), (ETH, True), (None, True)]
+        assert outcomes(failures) == [(BTC, True), (ETH, False), (None, True)]
         assert "No declared market data could be fetched" in failures[-1].message
         assert strategy.booked == []
 
@@ -359,7 +364,7 @@ class TestAReadThatFails:
 
         assert outcomes(failures) == [(None, True)]
         assert dry_strategy.booked == []
-        assert messages_at(caplog, logging.WARNING) == [failures[0].message]
+        assert messages_at(caplog, logging.ERROR) == [failures[0].message]
         assert "Account state fetch failed, skipping cycle" in failures[0].message
         assert cycle_strategy.booked == []
         assert sent(exchange) == []
@@ -369,7 +374,7 @@ class TestAReadThatFails:
         [
             (
                 ExchangeRecoverableError(MESSAGE),
-                logging.WARNING,
+                logging.ERROR,
                 f"Tracked position settlement failed, skipping cycle: {MESSAGE}",
                 True,
             ),

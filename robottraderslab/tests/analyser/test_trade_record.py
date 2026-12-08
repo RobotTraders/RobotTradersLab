@@ -42,8 +42,8 @@ def matched_amounts() -> MatchedAmounts:
 
 
 @pytest.fixture
-def trade_record(entry_fill) -> TradeRecord:
-    return TradeRecord.from_entry(entry_fill)
+def trade_record(entry_fill: pd.Series) -> TradeRecord:
+    return TradeRecord.from_entry(entry_fill, "long")
 
 
 @pytest.mark.parametrize(
@@ -59,12 +59,20 @@ def trade_record(entry_fill) -> TradeRecord:
     ],
 )
 def test_from_entry_sets_field_correctly(entry_fill, field, expected):
-    trade = TradeRecord.from_entry(entry_fill)
+    trade = TradeRecord.from_entry(entry_fill, "long")
+
     assert getattr(trade, field) == expected
 
 
+def test_the_entry_opens_the_side_it_is_given_whatever_the_fill_states(entry_fill):
+    trade = TradeRecord.from_entry(entry_fill, "short")
+
+    assert trade.side == "short"
+
+
 def test_from_entry_initialises_exit_fields(entry_fill):
-    trade = TradeRecord.from_entry(entry_fill)
+    trade = TradeRecord.from_entry(entry_fill, "long")
+
     assert trade.exit_time is None
     assert trade.exit_price == 0.0
     assert trade.exit_fee == 0.0
@@ -173,7 +181,7 @@ def test_pnl_calculations_with_various_scenarios(
         net=net_quantity, gross=gross_quantity, entry_fee=entry_fee, exit_fee=exit_fee
     )
 
-    trade = TradeRecord.from_entry(opening_fill)
+    trade = TradeRecord.from_entry(opening_fill, side)
     trade.fill_exit(closing_fill, matched_amounts)
 
     assert trade.gross_pnl == pytest.approx(expected_gross, rel=1e-9)
@@ -191,7 +199,7 @@ def test_fill_exit_converts_pnl_into_account_currency(entry_fill):
     )
     matched_amounts = MatchedAmounts(net=0.999, gross=1.0, entry_fee=10.0, exit_fee=5.0)
 
-    trade = TradeRecord.from_entry(entry_fill)
+    trade = TradeRecord.from_entry(entry_fill, "long")
     trade.fill_exit(closing_fill, matched_amounts)
 
     assert trade.gross_pnl == pytest.approx(1000.0 * 0.5)

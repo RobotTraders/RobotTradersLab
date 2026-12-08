@@ -11,6 +11,7 @@ from robottraderslab_core.exchanges import OrderType
 
 ENTRY_PRICE = 100.0
 TRAILING_SHARE = 0.1
+CLIENT_ORDER_ID = "fakebot99999-7"
 
 
 def _trailing_stops(sim):
@@ -242,6 +243,31 @@ class TestPlacingATrailingStop:
         (trailing_stop,) = _trailing_stops(sim)
         assert trailing_stop.order_id == replacing.order_id
         assert trailing_stop.trigger_price == pytest.approx(80.0)
+
+    @pytest.mark.parametrize(
+        "place",
+        [
+            lambda exchange, symbol: exchange.update_position_trailing_stop_ratio(
+                symbol, TRAILING_SHARE, CLIENT_ORDER_ID
+            ),
+            lambda exchange, symbol: exchange.update_position_trailing_stop(
+                symbol, distance=5.0, client_order_id=CLIENT_ORDER_ID
+            ),
+            lambda exchange, symbol: exchange.place_trailing_stop_order(
+                symbol, distance=5.0, client_order_id=CLIENT_ORDER_ID
+            ),
+        ],
+        ids=["share", "distance", "placement"],
+    )
+    async def test_the_trailing_stop_carries_the_client_order_id_it_is_placed_under(
+        self, sim, btc_usdt_perp, place
+    ):
+        await enter_position(sim, btc_usdt_perp, OrderSide.BUY)
+
+        await place(sim.exchange, btc_usdt_perp)
+
+        (trailing_stop,) = _trailing_stops(sim)
+        assert trailing_stop.client_order_id == CLIENT_ORDER_ID
 
     async def test_no_open_position_to_trail(self, sim, btc_usdt_perp):
         with pytest.raises(NoOpenPositionError):

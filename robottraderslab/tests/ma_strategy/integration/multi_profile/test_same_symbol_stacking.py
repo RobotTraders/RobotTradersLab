@@ -67,7 +67,7 @@ class TestSameSymbolStacking:
         "reduce_short": 4,
         "exit_short": 5,
     }
-    EXPECTED_CLOSED_TRADES = 28
+    EXPECTED_CLOSED_TRADES = 24
     EXPECTED_FINAL_BALANCE = 9836.526783776962
     EXPECTED_MAX_DRAWDOWN = -0.20245511166962907
     TOLERANCE = 0.01

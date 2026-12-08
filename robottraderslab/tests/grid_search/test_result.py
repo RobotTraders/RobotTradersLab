@@ -121,6 +121,8 @@ class TestFromBacktestWithoutFills:
                     "price",
                     "fee",
                     "fill_type",
+                    "order_id",
+                    "order_kind",
                 ]
             ),
             ohlcv_provider=cast(OHLCVProviderProtocol, None),

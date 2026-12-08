@@ -118,7 +118,7 @@ def _claims_in(
     try:
         declaration = tomllib.loads(document_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        logger.log(level, _UNREADABLE, document, e)
+        logger.log(level, _UNREADABLE + "; correct its TOML", document, e)
         return {}
     account = _account_of(declaration)
     if account is None:
