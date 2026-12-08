@@ -2,12 +2,20 @@ import asyncio
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from io import StringIO
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
-from simulated_backtest import create_backtester, create_envelope, create_exchange
+from simulated_backtest import (
+    EARLIEST_EXECUTION,
+    SERIES_START,
+    WARM_UP_CANDLES,
+    Candle,
+    create_backtester,
+    create_envelope,
+    create_exchange,
+    csv_of,
+)
 
 from robottraderslab import Symbol
 from robottraderslab.backtester.simulator import SimulatedFuturesExchange
@@ -23,15 +31,11 @@ from robottraderslab_envelope import EnvelopeStrategy
 from robottraderslab_envelope.band_tracking import held_bands
 
 BTC = Symbol.create("BTC/USDT:USDT")
-SERIES_START = datetime(2024, 1, 1, tzinfo=timezone.utc)
-WARM_UP_CANDLES = 10
-EARLIEST_EXECUTION = datetime.min.replace(tzinfo=timezone.utc)
 FLAT_TOLERANCE = 1e-9
 
 _RUNG_TAG = re.compile(r"^1h-([ls])(\d+)$")
 _NO_BANDS: frozenset[int] = frozenset()
 
-type Candle = tuple[float, float, float, float]
 type BandsBySide = tuple[frozenset[int], frozenset[int]]
 type Observation = tuple[datetime, frozenset[int], frozenset[int]]
 
@@ -143,16 +147,6 @@ def _sides_filled_at(fills: Iterable[Execution]) -> dict[datetime, set[str]]:
     return sides
 
 
-def _csv_of(candles: Iterable[Candle]) -> StringIO:
-    rows = ["date,open,high,low,close,volume"]
-    for hour, (open_, high, low, close) in enumerate(candles):
-        moment = SERIES_START + timedelta(hours=hour)
-        rows.append(
-            f"{moment:%Y-%m-%d %H:%M:%S}+0000,{open_},{high},{low},{close},1000"
-        )
-    return StringIO("\n".join(rows) + "\n")
-
-
 def _recording_envelope(observations: list[Observation]) -> type[EnvelopeStrategy]:
     class RecordingEnvelope(EnvelopeStrategy):
         def book_profile_actions(
@@ -198,7 +192,7 @@ def run(
     backtester = create_backtester(
         strategy,
         exchange,
-        CSVOHLCVProvider(file=_csv_of(_CANDLES), symbol=BTC, timeframe="1h"),
+        CSVOHLCVProvider(file=csv_of(_CANDLES), symbol=BTC, timeframe="1h"),
         f"{start:%Y-%m-%d %H:%M:%S}",
         f"{end:%Y-%m-%d %H:%M:%S}",
     )

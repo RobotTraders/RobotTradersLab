@@ -196,8 +196,8 @@ class TestRestingRungBalance:
             asyncio.run(strategy.setup(StrategyRequirements()))
 
         assert _warnings(caplog) == [
-            "The resting rungs of every profile lock 120% of the balance; "
-            "the venue refuses the rungs beyond it."
+            "The rungs of every profile need 120% of the balance once they "
+            "fill; the venue refuses the rungs beyond it."
         ]
 
     def test_rungs_fitting_the_balance(self, make_strategy, caplog):

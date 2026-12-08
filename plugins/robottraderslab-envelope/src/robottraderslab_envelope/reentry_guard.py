@@ -1,15 +1,24 @@
 import logging
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Iterable, Mapping, MutableMapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
 from robottraderslab import Symbol, TimeFrame
-from robottraderslab.strategies import Execution, OHLCVs, OrderSide, PositionSide
+from robottraderslab.strategies import Execution, OHLCVs, PositionSide
+
+from .profile_config import ProfileConfig
 
 logger = logging.getLogger(__name__)
 
+_MEMORY_KEY = "reentry"
+_STOPPED_AT = "stopped_at"
+_CLEARED = "cleared"
 _CLEARANCE_DIRECTION = {PositionSide.LONG: "above", PositionSide.SHORT: "below"}
+_NO_CROSSING = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,149 +34,282 @@ class ReentryState:
     blocked_sides: frozenset[PositionSide]
 
     def is_entry_allowed(self, side: PositionSide) -> bool:
+        """Report whether the side may be entered."""
         return side not in self.blocked_sides
+
+
+@dataclass(frozen=True, slots=True)
+class _SideLock:
+    stopped_at: datetime
+    cleared: bool
+
+
+type _LockKey = tuple[str, PositionSide]
 
 
 class ReentryGuard:
     """Blocks re-entry after a stop-loss until price closes back across the reference.
 
-    A side is blocked when the most recent stop-loss fill on that side has not
-    yet been followed by a close on the opposite side of the moving-average
-    reference.
+    A side is blocked from its latest stop-loss until a candle opened after it
+    closes back across the reference, however many candles that takes. The
+    guard keeps the latest stop-loss of each symbol and side and whether a close
+    has cleared it, so a stop-loss that has left the fills of a later call still
+    blocks its side, and a cleared side stays open until its next stop-loss.
 
-    A stop-loss is judged only while every candle after it carries the
-    reference, so the verdict a cycle reaches holds on the next one, whose
-    window starts a candle later and leaves the reference of its first
-    candles unset.
+    What the guard keeps lives in the memory it is given: it reads the memory
+    once, when it is built with `from_memory`, and writes into it each time a
+    side locks, clears or meets a later stop-loss, and at no other time. A guard
+    built on the memory another left behind judges as the one that left it.
     """
 
-    def __init__(self) -> None:
-        self._last_blocked: dict[Symbol, frozenset[PositionSide]] = {}
+    def __init__(
+        self,
+        strategy_memory: MutableMapping[str, Any],
+        locks: dict[_LockKey, _SideLock],
+    ) -> None:
+        """Take the memory the guard writes into and the locks it starts from.
+
+        Args:
+            strategy_memory: The object the guard keeps its locks in.
+            locks: What the guard knows of each symbol and side, as
+                `from_memory` reads it from the memory.
+        """
+        self._strategy_memory = strategy_memory
+        self._locks = locks
+
+    @classmethod
+    def from_memory(cls, strategy_memory: MutableMapping[str, Any]) -> "ReentryGuard":
+        """Build a guard on the memory, starting from the locks it holds.
+
+        Args:
+            strategy_memory: The object the guard keeps its locks in. An entry of
+                it that cannot be read is logged and counted absent; building
+                the guard leaves the memory as it is.
+        """
+        return cls(strategy_memory, _read_locks(strategy_memory))
 
     def state_for(
         self,
         symbol: Symbol,
         timeframe: TimeFrame,
-        reference_column: str,
+        crossing_columns: Mapping[PositionSide, str],
         ohlcvs: OHLCVs,
-        fills: list[Execution],
+        stop_loss_fills: Iterable[Execution],
         timestamp: datetime,
     ) -> ReentryState:
-        """Return the current re-entry state for the symbol.
+        """Update the locks of the symbol from the fills and the closes, and return its state.
+
+        Every side of `crossing_columns` is updated at each call, and the
+        memory changes only when one of them locks, clears or meets a later
+        stop-loss. The state returned blocks each of those sides that is locked.
 
         Args:
-            reference_column: Column carrying the price a stopped-out side
-                must clear before it may be entered again.
-            ohlcvs: Candles covering the window the fills fall in.
-            fills: Stop-loss fills covering at least the loaded window; fills
-                for other symbols or before the window are ignored. A fill
-                stamped after `timestamp` is a stop-loss the venue filled
-                once that candle had closed; it blocks its side until a
-                later close clears it.
+            crossing_columns: Each side the profile trades, with the column
+                holding, at every candle, the index of the latest candle that
+                closed across the reference to clear that side, or -1 when
+                none has.
+            ohlcvs: Candles holding the columns of `crossing_columns`.
+            stop_loss_fills: Stop-loss fills of the symbol. A fill stamped after `timestamp` is a stop-loss the
+                venue filled once that candle had closed; it blocks its side
+                until a later close clears it.
             timestamp: The moment the current candle closed. Candles closing
                 after it are ignored.
         """
-        symbol_fills = [
-            fill
-            for fill in fills
-            if fill.symbol == symbol
-            and _is_in_window(ohlcvs, symbol, timeframe, fill.timestamp)
-            and _is_judged(ohlcvs, symbol, timeframe, reference_column, fill, timestamp)
-        ]
-        if not symbol_fills:
-            return self._record_state(symbol, frozenset(), {}, timestamp)
-
-        latest_by_side: dict[PositionSide, Execution] = {}
-        for fill in symbol_fills:
-            side = _closed_position_side(fill)
-            current = latest_by_side.get(side)
-            if current is None or fill.timestamp > current.timestamp:
-                latest_by_side[side] = fill
-
-        blocked = frozenset(
-            side
-            for side, fill in latest_by_side.items()
-            if not _has_cleared(
-                ohlcvs, symbol, timeframe, reference_column, fill, timestamp
+        stopped_at = _latest_stop_loss_by_side(stop_loss_fills)
+        for side, column in crossing_columns.items():
+            before = self._locks.get((symbol, side))
+            side_lock = _meet_stop_loss(before, stopped_at.get(side))
+            if (
+                side_lock is not None
+                and not side_lock.cleared
+                and not _is_blocked(
+                    ohlcvs, symbol, timeframe, column, side_lock.stopped_at, timestamp
+                )
+            ):
+                side_lock = replace(side_lock, cleared=True)
+            if side_lock is not None and side_lock != before:
+                self._keep(symbol, side, side_lock)
+                _log_change(symbol, side, before, side_lock, timestamp)
+        return ReentryState(
+            blocked_sides=frozenset(
+                side for side in crossing_columns if self._is_locked(symbol, side)
             )
         )
-        return self._record_state(symbol, blocked, latest_by_side, timestamp)
 
-    def _record_state(
-        self,
-        symbol: Symbol,
-        blocked: frozenset[PositionSide],
-        latest_by_side: dict[PositionSide, Execution],
-        timestamp: datetime,
-    ) -> ReentryState:
-        previous = self._last_blocked.get(symbol, frozenset())
-        for side in sorted(blocked - previous, key=lambda s: s.value):
-            logger.info(
-                f"{symbol}: {side.value} entries suspended after stop-loss at "
-                f"{latest_by_side[side].timestamp}, waiting for a close back "
-                f"{_CLEARANCE_DIRECTION[side]} the moving average"
-            )
-        for side in sorted(previous - blocked, key=lambda s: s.value):
-            logger.info(
-                f"{symbol}: {side.value} entries resumed at {timestamp}, close "
-                f"crossed back {_CLEARANCE_DIRECTION[side]} the moving average"
-            )
-        self._last_blocked[symbol] = blocked
-        return ReentryState(blocked_sides=blocked)
+    def _is_locked(self, symbol: Symbol, side: PositionSide) -> bool:
+        side_lock = self._locks.get((symbol, side))
+        return side_lock is not None and not side_lock.cleared
+
+    def _keep(self, symbol: Symbol, side: PositionSide, side_lock: _SideLock) -> None:
+        self._locks[symbol, side] = side_lock
+        by_side = _memory_section(
+            _memory_section(self._strategy_memory, _MEMORY_KEY), symbol
+        )
+        by_side[side.value] = {
+            _STOPPED_AT: side_lock.stopped_at.isoformat(),
+            _CLEARED: side_lock.cleared,
+        }
 
 
-def _is_in_window(
-    ohlcvs: OHLCVs, symbol: Symbol, timeframe: TimeFrame, moment: datetime
-) -> bool:
-    """A stop-loss filled after the last loaded close has no candle following it,
-    and the guard still counts it.
+def add_crossing_columns(
+    profile: ProfileConfig, ohlcvs: OHLCVs, reference: npt.NDArray[np.float64]
+) -> None:
+    """Store, for each side the profile trades, its latest candle to close across the reference."""
+    latest_crosses = compute_last_crossings(
+        ohlcvs.column(profile.symbol, profile.timeframe, "close"), reference
+    )
+    for side, column in profile.last_cross_columns.items():
+        ohlcvs.add_column(
+            profile.symbol, profile.timeframe, column, latest_crosses[side]
+        )
+
+
+def compute_last_crossings(
+    close: npt.NDArray[np.float64], reference: npt.NDArray[np.float64]
+) -> dict[PositionSide, npt.NDArray[np.int64]]:
+    """Return each side's index of the latest candle that cleared it, at every candle.
+
+    A side clears on a candle that closed across the reference, and holds -1
+    until the first. A stopped long side clears on a close above the reference
+    and a stopped short side on a close below it. A candle whose reference is
+    unset crosses nothing. `reference` holds one value per candle of `close`,
+    and so does each returned array.
     """
-    if ohlcvs.covers(symbol, timeframe, moment):
-        return True
-    candle_count = len(ohlcvs.column(symbol, timeframe, "close"))
-    closed_by_moment = ohlcvs.candles_between(symbol, timeframe, moment).stop
-    return int(closed_by_moment) == candle_count
+    candle_indexes = np.arange(close.size)
+    return {
+        PositionSide.LONG: _latest(close > reference, candle_indexes),
+        PositionSide.SHORT: _latest(close < reference, candle_indexes),
+    }
 
 
-def _is_judged(
-    ohlcvs: OHLCVs,
-    symbol: Symbol,
-    timeframe: TimeFrame,
-    reference_column: str,
-    fill: Execution,
-    boundary: datetime,
-) -> bool:
-    since_fill = _since_fill(ohlcvs, symbol, timeframe, fill, boundary)
-    references = ohlcvs.column(symbol, timeframe, reference_column)[since_fill]
-    return not np.isnan(references).any()
+def _read_locks(strategy_memory: Mapping[str, Any]) -> dict[_LockKey, _SideLock]:
+    if _MEMORY_KEY not in strategy_memory:
+        return {}
+    by_symbol = _stored_object(strategy_memory[_MEMORY_KEY], repr(_MEMORY_KEY))
+    if by_symbol is None:
+        return {}
+    locks: dict[_LockKey, _SideLock] = {}
+    for symbol, by_side in by_symbol.items():
+        locks.update(_read_symbol_locks(symbol, by_side))
+    return locks
 
 
-def _since_fill(
-    ohlcvs: OHLCVs,
-    symbol: Symbol,
-    timeframe: TimeFrame,
-    fill: Execution,
-    boundary: datetime,
-) -> slice:
-    return ohlcvs.candles_between(symbol, timeframe, boundary, after=fill.timestamp)
+def _read_symbol_locks(symbol: str, stored: Any) -> dict[_LockKey, _SideLock]:
+    by_side = _stored_object(stored, f"of {symbol}")
+    if by_side is None:
+        return {}
+    locks: dict[_LockKey, _SideLock] = {}
+    for side_name, stored_lock in by_side.items():
+        try:
+            locks[symbol, PositionSide(side_name)] = _read_lock(stored_lock)
+        except (KeyError, OverflowError, TypeError, ValueError) as error:
+            logger.warning(
+                f"Re-entry memory of {symbol} {side_name} is not read, "
+                f"counted absent: {error!r}"
+            )
+    return locks
+
+
+def _read_lock(stored_lock: Any) -> _SideLock:
+    if not isinstance(stored_lock, Mapping):
+        raise ValueError("the entry is not an object")
+    cleared = stored_lock[_CLEARED]
+    if not isinstance(cleared, bool):
+        raise ValueError("`cleared` is neither true nor false")
+    return _SideLock(_utc(datetime.fromisoformat(stored_lock[_STOPPED_AT])), cleared)
+
+
+def _latest_stop_loss_by_side(
+    stop_loss_fills: Iterable[Execution],
+) -> dict[PositionSide, datetime]:
+    latest: dict[PositionSide, datetime] = {}
+    for fill in stop_loss_fills:
+        position_side = _closed_position_side(fill)
+        moment = _utc(fill.timestamp)
+        if moment > latest.get(position_side, datetime.min):
+            latest[position_side] = moment
+    return latest
 
 
 def _closed_position_side(fill: Execution) -> PositionSide:
-    """A reducing execution sells to close a long and buys to close a short."""
-    return PositionSide.SHORT if fill.side == OrderSide.BUY else PositionSide.LONG
+    return (
+        PositionSide.SHORT
+        if fill.side == PositionSide.SHORT.closing_side
+        else PositionSide.LONG
+    )
 
 
-def _has_cleared(
+def _utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(UTC).replace(tzinfo=None)
+
+
+def _meet_stop_loss(
+    side_lock: _SideLock | None, stopped_at: datetime | None
+) -> _SideLock | None:
+    if stopped_at is None or (
+        side_lock is not None and stopped_at <= side_lock.stopped_at
+    ):
+        return side_lock
+    return _SideLock(stopped_at, cleared=False)
+
+
+def _is_blocked(
     ohlcvs: OHLCVs,
     symbol: Symbol,
     timeframe: TimeFrame,
-    reference_column: str,
-    fill: Execution,
-    boundary: datetime,
+    crossing_column: str,
+    stopped_at: datetime,
+    timestamp: datetime,
 ) -> bool:
-    since_fill = _since_fill(ohlcvs, symbol, timeframe, fill, boundary)
-    closes = ohlcvs.column(symbol, timeframe, "close")[since_fill]
-    references = ohlcvs.column(symbol, timeframe, reference_column)[since_fill]
-    if _closed_position_side(fill) == PositionSide.LONG:
-        return bool((closes > references).any())
-    return bool((closes < references).any())
+    """A candle opened at or after the stop-loss clears it.
+
+    The candle the stop-loss fired in does not, and a stop-loss filled after
+    the last close has no candle after it.
+    """
+    span = ohlcvs.candles_between(symbol, timeframe, timestamp, after=stopped_at)
+    if span.stop == 0:
+        return True
+    last_crossing = ohlcvs.column(symbol, timeframe, crossing_column)[span.stop - 1]
+    return bool(last_crossing < span.start)
+
+
+def _log_change(
+    symbol: Symbol,
+    side: PositionSide,
+    before: _SideLock | None,
+    side_lock: _SideLock,
+    timestamp: datetime,
+) -> None:
+    if not side_lock.cleared:
+        logger.info(
+            f"{symbol}: {side.value} entries suspended after stop-loss at "
+            f"{side_lock.stopped_at}, waiting for a close back "
+            f"{_CLEARANCE_DIRECTION[side]} the moving average",
+        )
+    elif before is not None and not before.cleared:
+        logger.info(
+            f"{symbol}: {side.value} entries resumed at {timestamp}, close "
+            f"crossed back {_CLEARANCE_DIRECTION[side]} the moving average",
+        )
+
+
+def _stored_object(stored: Any, description: str) -> dict[str, Any] | None:
+    if isinstance(stored, dict):
+        return stored
+    logger.warning(f"Re-entry memory {description} is not an object, ignored")
+    return None
+
+
+def _memory_section(memory: MutableMapping[str, Any], key: str) -> dict[str, Any]:
+    stored = memory.get(key)
+    if not isinstance(stored, dict):
+        stored = memory[key] = {}
+    return stored
+
+
+def _latest(
+    crossed: npt.NDArray[np.bool_], candle_indexes: npt.NDArray[np.intp]
+) -> npt.NDArray[np.int64]:
+    return np.maximum.accumulate(np.where(crossed, candle_indexes, _NO_CROSSING))
