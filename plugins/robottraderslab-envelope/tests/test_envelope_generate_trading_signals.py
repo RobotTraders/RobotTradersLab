@@ -162,6 +162,44 @@ class TestGenerateTradingSignals:
         expected = (max(105.0, 110.0, 108.0) + min(95.0, 90.0, 92.0)) / 2
         assert references[2] == pytest.approx(expected)
 
+    def test_adds_the_index_of_the_latest_cross_back_for_each_side(
+        self, strategy_factory
+    ):
+        strategy = strategy_factory(_profile(average_type="SMA", average_period=3))
+        ohlcvs = _build_ohlcvs(close=[100.0, 102.0, 104.0, 100.0, 99.0])
+
+        strategy.generate_trading_signals(ohlcvs)
+
+        assert _collect_values(ohlcvs, f"{SETUP_ID}_last_cross_long") == [
+            -1,
+            -1,
+            2,
+            2,
+            2,
+        ]
+        assert _collect_values(ohlcvs, f"{SETUP_ID}_last_cross_short") == [
+            -1,
+            -1,
+            -1,
+            3,
+            4,
+        ]
+
+    def test_adds_no_cross_column_for_a_side_the_profile_does_not_trade(
+        self, strategy_factory
+    ):
+        long_only = {
+            key: value for key, value in _profile().items() if key != "envelopes"
+        } | {"long_envelopes": [0.05]}
+        strategy = strategy_factory(long_only)
+        ohlcvs = _build_ohlcvs(close=[100.0, 102.0, 104.0, 100.0, 99.0])
+
+        strategy.generate_trading_signals(ohlcvs)
+
+        assert ohlcvs.column(BTC, TIMEFRAME, f"{SETUP_ID}_last_cross_long").size == 5
+        with pytest.raises(KeyError):
+            ohlcvs.column(BTC, TIMEFRAME, f"{SETUP_ID}_last_cross_short")
+
     def test_bands_fall_the_offset_from_the_reference(self, strategy_factory):
         strategy = strategy_factory(_profile(envelopes=[0.10], average_period=1))
         ohlcvs = _build_ohlcvs(close=[100.0])

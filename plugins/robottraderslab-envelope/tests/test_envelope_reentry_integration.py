@@ -6,6 +6,7 @@ from typing import Any
 import pandas as pd
 import pytest
 from robottraderslab_core.engine import BASE_DELAY_SECONDS, MAX_ATTEMPTS
+from simulated_backtest import ENVELOPE, TIMEFRAME, crossing_columns, make_profile
 
 from robottraderslab import Symbol
 from robottraderslab.backtester.simulator import (
@@ -28,32 +29,17 @@ from robottraderslab.strategies.futures import (
     FuturesOrderBatchAction,
 )
 from robottraderslab_envelope import EnvelopeStrategy
-from robottraderslab_envelope.reentry_guard import ReentryGuard
+from robottraderslab_envelope.reentry_guard import ReentryGuard, compute_last_crossings
 
 BTC = Symbol.create("BTC/USDT:USDT")
 ETH = Symbol.create("ETH/USDT:USDT")
-TIMEFRAME = "1h"
 BAR_START = datetime(2024, 1, 1)
 REFERENCE = 100.0
-ENVELOPE = 0.05
-
-
-def _make_profile(symbol: Symbol) -> dict[str, Any]:
-    return {
-        "symbol": str(symbol),
-        "timeframe": TIMEFRAME,
-        "average_type": "SMA",
-        "average_period": 3,
-        "envelopes": [ENVELOPE],
-        "stop_loss_pct": 0.04,
-        "total_balance_ratio": 0.3,
-        "leverage": 5.0,
-        "margin_mode": "isolated",
-    }
+BOTH_SIDES = crossing_columns(BTC)
 
 
 def _build_ohlcvs(
-    closes_by_symbol: dict[Symbol, list[float]],
+    closes_by_symbol: dict[Symbol, list[float]], reference: float = REFERENCE
 ) -> tuple[OHLCVs, datetime]:
     n_bars = len(next(iter(closes_by_symbol.values())))
     dates = pd.date_range(BAR_START, periods=n_bars, freq="1h")
@@ -74,20 +60,21 @@ def _build_ohlcvs(
     for symbol in closes_by_symbol:
         profile_id = str(symbol)
         ohlcvs.add_column(
-            symbol, TIMEFRAME, f"{profile_id}_reference", [REFERENCE] * n_bars
+            symbol, TIMEFRAME, f"{profile_id}_reference", [reference] * n_bars
         )
         ohlcvs.add_column(
             symbol,
             TIMEFRAME,
             f"{profile_id}_band_low_1",
-            [REFERENCE * (1 - ENVELOPE)] * n_bars,
+            [reference * (1 - ENVELOPE)] * n_bars,
         )
         ohlcvs.add_column(
             symbol,
             TIMEFRAME,
             f"{profile_id}_band_high_1",
-            [REFERENCE * (1 + ENVELOPE)] * n_bars,
+            [reference * (1 + ENVELOPE)] * n_bars,
         )
+        _add_crossings(ohlcvs, symbol)
     last_timestamp = BAR_START
     for snapshot in ohlcvs._iter_timeframes():
         last_timestamp = snapshot.timestamp
@@ -159,7 +146,7 @@ class _StrategyHarness:
 
 @pytest.fixture
 def btc_harness(entry_order: str) -> _StrategyHarness:
-    harness = _StrategyHarness([_make_profile(BTC)], entry_order)
+    harness = _StrategyHarness([make_profile(BTC)], entry_order)
     harness.setup()
     return harness
 
@@ -206,11 +193,80 @@ class TestReentryLifecycleIntegration:
         assert len(_entry_rungs(bookkeeper, BTC, OrderSide.SELL)) == 1
 
 
+class TestReentryMemory:
+    def test_a_lock_is_kept_in_the_memory_the_requirements_hold(self, btc_harness):
+        btc_harness.record_sl_fill(
+            BTC, PositionSide.LONG, BAR_START + timedelta(hours=4)
+        )
+        ohlcvs, last_timestamp = _build_ohlcvs({BTC: [100.0] * 5 + [95.0] * 5})
+
+        btc_harness.strategy.book_trading_actions(
+            ohlcvs,
+            btc_harness.account_state(BAR_START),
+            last_timestamp,
+            BookKeeper(),
+            [TIMEFRAME],
+        )
+
+        assert btc_harness.requirements.memory["reentry"][BTC]["long"] == {
+            "stopped_at": "2024-01-01T04:00:00",
+            "cleared": False,
+        }
+
+    def test_a_stop_loss_met_on_a_cycle_with_unset_levels_still_locks_its_side(
+        self, btc_harness
+    ):
+        btc_harness.record_sl_fill(
+            BTC, PositionSide.LONG, BAR_START + timedelta(hours=4)
+        )
+        closes = {BTC: [100.0] * 5 + [97.0] * 5}
+        unset_levels, last_timestamp = _build_ohlcvs(closes, reference=float("nan"))
+        set_levels, _ = _build_ohlcvs(closes)
+        btc_harness.strategy.book_trading_actions(
+            unset_levels,
+            btc_harness.account_state(BAR_START),
+            last_timestamp,
+            BookKeeper(),
+            [TIMEFRAME],
+        )
+        bookkeeper = BookKeeper()
+
+        btc_harness.strategy.book_trading_actions(
+            set_levels,
+            btc_harness.account_state(BAR_START + timedelta(hours=5)),
+            last_timestamp,
+            bookkeeper,
+            [TIMEFRAME],
+        )
+
+        assert _entry_rungs(bookkeeper, BTC, OrderSide.BUY) == []
+
+    def test_a_lock_the_memory_holds_when_the_strategy_is_set_up_blocks_its_side(
+        self, entry_order
+    ):
+        harness = _StrategyHarness([make_profile(BTC)], entry_order)
+        harness.requirements.memory["reentry"] = {
+            BTC: {"long": {"stopped_at": "2024-01-01T04:00:00", "cleared": False}}
+        }
+        harness.setup()
+        ohlcvs, last_timestamp = _build_ohlcvs({BTC: [100.0] * 5 + [95.0] * 5})
+        bookkeeper = BookKeeper()
+
+        harness.strategy.book_trading_actions(
+            ohlcvs,
+            harness.account_state(BAR_START),
+            last_timestamp,
+            bookkeeper,
+            [TIMEFRAME],
+        )
+
+        assert _entry_rungs(bookkeeper, BTC, OrderSide.BUY) == []
+        assert len(_entry_rungs(bookkeeper, BTC, OrderSide.SELL)) == 1
+
+
 class TestReentrySymbolIsolation:
     def test_sl_on_btc_does_not_gate_eth(self, entry_order):
-        harness = _StrategyHarness(
-            [_make_profile(BTC), _make_profile(ETH)], entry_order
-        )
+        harness = _StrategyHarness([make_profile(BTC), make_profile(ETH)], entry_order)
         harness.setup()
         harness.record_sl_fill(BTC, PositionSide.LONG, BAR_START + timedelta(hours=4))
         ohlcvs, last_timestamp = _build_ohlcvs(
@@ -249,7 +305,8 @@ def _candles_around_a_stop(closes_from_19h: list[float]) -> OHLCVs:
         index=pd.date_range("2024-01-01 17:00", periods=5, freq="1h"),
     )
     ohlcvs = OHLCVs({TIMEFRAME: {BTC: frame}})
-    ohlcvs.add_column(BTC, TIMEFRAME, "reference", [REFERENCE] * 5)
+    ohlcvs.add_column(BTC, TIMEFRAME, f"{BTC}_reference", [REFERENCE] * 5)
+    _add_crossings(ohlcvs, BTC)
     return ohlcvs
 
 
@@ -290,8 +347,13 @@ def _live_stop_loss() -> Execution:
 
 
 def _blocked_sides(ohlcvs: OHLCVs, fill: Execution) -> frozenset[PositionSide]:
-    state = ReentryGuard().state_for(
-        BTC, TIMEFRAME, "reference", ohlcvs, [fill], datetime(2024, 1, 1, 22)
+    state = ReentryGuard.from_memory({}).state_for(
+        BTC,
+        TIMEFRAME,
+        BOTH_SIDES,
+        ohlcvs,
+        [fill],
+        datetime(2024, 1, 1, 22),
     )
     return state.blocked_sides
 
@@ -321,3 +383,12 @@ class TestReentryLiveAndBacktestAgree:
 
         assert simulated == frozenset()
         assert live == frozenset()
+
+
+def _add_crossings(ohlcvs: OHLCVs, symbol: Symbol) -> None:
+    crossings = compute_last_crossings(
+        ohlcvs.column(symbol, TIMEFRAME, "close"),
+        ohlcvs.column(symbol, TIMEFRAME, f"{symbol}_reference"),
+    )
+    for side, column in crossings.items():
+        ohlcvs.add_column(symbol, TIMEFRAME, crossing_columns(symbol)[side], column)

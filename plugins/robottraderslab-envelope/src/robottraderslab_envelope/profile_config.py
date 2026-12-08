@@ -28,7 +28,7 @@ _RUNG_TAG_LETTER: dict[PositionSide, str] = {
     PositionSide.SHORT: "s",
 }
 _ENVELOPE_KEYS = ("envelopes", "long_envelopes", "short_envelopes")
-_WARM_UP_AND_GUARD_PERIODS = 2
+_WARM_UP_AND_CROSSING_PERIODS = 2
 
 
 class AverageType(StrEnum):
@@ -101,12 +101,25 @@ class ProfileConfig(Profile):
         }
 
     @cached_property
-    def lookback(self) -> int:
-        """The first period fills the average; the second gives every candle
-        after a stop-loss a set average, which the re-entry guard needs to
-        judge it.
+    def last_cross_columns(self) -> dict[PositionSide, str]:
+        """Name, for each side the profile trades, its column of the latest clearing candle.
+
+        The column holds the index of the latest candle that closed across the
+        reference to clear a stop-loss on that side.
         """
-        return _WARM_UP_AND_GUARD_PERIODS * self.average_period
+        return {
+            side: f"{self.profile_id}_last_cross_{side.value}"
+            for side in self.rung_counts
+        }
+
+    @cached_property
+    def lookback(self) -> int:
+        """Return twice the average period.
+
+        The first period fills the average; the second gives the newest candles a
+        set average, so a close across it is read on each of them.
+        """
+        return _WARM_UP_AND_CROSSING_PERIODS * self.average_period
 
     @cached_property
     def offsets_by_side(self) -> dict[PositionSide, list[float]]:

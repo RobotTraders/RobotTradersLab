@@ -7,6 +7,7 @@ from typing import ClassVar, Literal
 from robottraderslab import Symbol
 from robottraderslab.exceptions import BotCriticalError
 from robottraderslab.strategies import (
+    AccountSnapshot,
     AccountSnapshots,
     BookKeeper,
     Execution,
@@ -35,8 +36,9 @@ from .envelope_indicator import compute_envelope, compute_reference
 from .position_protection import book_position_protections
 from .profile_config import ProfileConfig
 from .profile_snapshot import ProfileSnapshot
-from .reentry_guard import ReentryGuard
+from .reentry_guard import ReentryGuard, ReentryState, add_crossing_columns
 from .rungs import (
+    WantedRung,
     entered_side,
     rung_band_index,
     wanted_while_flat,
@@ -95,6 +97,9 @@ class EnvelopeStrategy(ProfileStrategy[ProfileConfig]):
         profile_snapshot = ProfileSnapshot.build(
             profile, ohlcvs, account_snapshot, self._entry_order
         )
+        reentry_state = self._reentry_state(
+            profile, ohlcvs, account_snapshot, timestamp
+        )
         if profile_snapshot.has_nan_levels:
             logger.warning(
                 f"{profile.profile_id} ({profile.symbol}): envelope levels are NaN, "
@@ -103,43 +108,14 @@ class EnvelopeStrategy(ProfileStrategy[ProfileConfig]):
             book_cancel_entries(self.account, profile, profile_snapshot, bookkeeper)
             return
 
-        reentry_state = self._reentry_guard.state_for(
-            profile.symbol,
-            profile.timeframe,
-            profile.reference_column,
-            ohlcvs,
-            account_snapshot.stop_loss_fills(profile.symbol),
-            timestamp,
-        )
         position = profile_snapshot.position
         if position is not None:
             book_position_protections(
-                self.account,
-                profile,
-                profile_snapshot,
-                position,
-                bookkeeper,
+                self.account, profile, profile_snapshot, position, bookkeeper
             )
-            wanted = wanted_while_holding(
-                self.account,
-                profile,
-                profile_snapshot,
-                position,
-                held_bands(profile, position.side, self._position_tracker),
-                reentry_state,
-                account_snapshot,
-                self._entry_order,
-            )
-        else:
-            wanted = wanted_while_flat(
-                self.account,
-                profile,
-                profile_snapshot,
-                reentry_state,
-                account_snapshot,
-                self._entry_order,
-            )
-
+        wanted = self._wanted_rungs(
+            profile, profile_snapshot, reentry_state, account_snapshot
+        )
         self._update_rungs(
             self.account,
             profile,
@@ -163,25 +139,38 @@ class EnvelopeStrategy(ProfileStrategy[ProfileConfig]):
         for side, columns in profile.band_columns.items():
             for column, band in zip(columns, levels.bands[side], strict=True):
                 ohlcvs.add_column(symbol, timeframe, column, band)
+        add_crossing_columns(profile, ohlcvs, levels.reference)
 
     async def setup(self, requirements: StrategyRequirements) -> None:
         self._entry_order = _ENTRY_ORDERS[self.entry_order]
         self._update_rungs = _RUNG_UPDATERS[self.update_mode]
-        self._reentry_guard = ReentryGuard()
+        self._reentry_guard = ReentryGuard.from_memory(requirements.memory)
         self._profiles_by_symbol = {
             profile.symbol: profile for profile in self.profiles
         }
         _validate_profiles(self.profiles)
         _validate_entry_order(self.entry_order, self.account)
-        if self.account.capabilities.reserves_margin_on_pending_orders:
+        if (
+            self.entry_order == "limit"
+            and self.account.capabilities.reserves_margin_on_resting_limit_orders
+        ):
             logger.info(
-                "The exchange reserves margin on pending orders; the envelope "
-                "keeps many resting orders open at once, so only the rungs "
+                "The exchange reserves margin on resting limit orders; the "
+                "envelope keeps many of them open at once, so only the rungs "
                 "covered by free margin will fill."
             )
         _warn_when_resting_rungs_outgrow_the_balance(self.profiles)
         for profile in self.profiles:
             requirements.ohlcv.add(profile.symbol, profile.timeframe, profile.lookback)
+        self._declare_account(requirements)
+        self._position_tracker = requirements.tracker.add(
+            self.account,
+            symbols=tracked_symbols(self.profiles),
+            tags=tags_by_tracking_id(self.profiles),
+            netted=True,
+        )
+
+    def _declare_account(self, requirements: StrategyRequirements) -> None:
         requirements.account.add(
             self.account,
             symbols=[profile.symbol for profile in self.profiles],
@@ -194,12 +183,6 @@ class EnvelopeStrategy(ProfileStrategy[ProfileConfig]):
             notify_entry_fills=True,
             describe_fills=self._describe_fill,
             margin_targets=_margin_targets(self.profiles),
-        )
-        self._position_tracker = requirements.tracker.add(
-            self.account,
-            symbols=tracked_symbols(self.profiles),
-            tags=tags_by_tracking_id(self.profiles),
-            netted=True,
         )
 
     def _describe_fill(self, fill: Execution) -> str | None:
@@ -219,6 +202,50 @@ class EnvelopeStrategy(ProfileStrategy[ProfileConfig]):
         if band_index is None:
             return None
         return f"entry rung {band_index} of {len(profile.offsets_by_side[side])}"
+
+    def _reentry_state(
+        self,
+        profile: ProfileConfig,
+        ohlcvs: OHLCVs,
+        account_snapshot: AccountSnapshot,
+        timestamp: datetime,
+    ) -> ReentryState:
+        return self._reentry_guard.state_for(
+            profile.symbol,
+            profile.timeframe,
+            profile.last_cross_columns,
+            ohlcvs,
+            account_snapshot.stop_loss_fills(profile.symbol),
+            timestamp,
+        )
+
+    def _wanted_rungs(
+        self,
+        profile: ProfileConfig,
+        profile_snapshot: ProfileSnapshot,
+        reentry_state: ReentryState,
+        account_snapshot: AccountSnapshot,
+    ) -> list[WantedRung]:
+        position = profile_snapshot.position
+        if position is None:
+            return wanted_while_flat(
+                self.account,
+                profile,
+                profile_snapshot,
+                reentry_state,
+                account_snapshot,
+                self._entry_order,
+            )
+        return wanted_while_holding(
+            self.account,
+            profile,
+            profile_snapshot,
+            position,
+            held_bands(profile, position.side, self._position_tracker),
+            reentry_state,
+            account_snapshot,
+            self._entry_order,
+        )
 
 
 def _validate_profiles(profiles: Sequence[ProfileConfig]) -> None:
@@ -259,14 +286,17 @@ def _warn_when_resting_rungs_outgrow_the_balance(
     share = sum(_resting_balance_share(profile) for profile in profiles)
     if share > _WHOLE_BALANCE:
         logger.warning(
-            f"The resting rungs of every profile lock {share:.0%} of the "
-            "balance; the venue refuses the rungs beyond it."
+            f"The rungs of every profile need {share:.0%} of the balance once "
+            "they fill; the venue refuses the rungs beyond it."
         )
 
 
 def _resting_balance_share(profile: ProfileConfig) -> float:
-    """A resting rung locks the margin of what it would open, and only a
-    share of the total balance is known before the first candle.
+    """A rung needs the margin of what it would open.
+
+    The venue locks that margin while the rung rests where it locks a resting
+    limit order's margin, and at its fill otherwise; only a share of the total
+    balance is known before the first candle.
     """
     if not isinstance(profile.sizing, TotalBalanceRatio):
         return 0.0

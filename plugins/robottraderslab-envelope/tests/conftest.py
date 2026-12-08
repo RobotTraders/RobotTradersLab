@@ -228,9 +228,7 @@ def fold_fills(
         window_start: datetime = FIRST_CANDLE,
     ) -> AccountSnapshots:
         state = make_account_state(holding=held, executions=fills)
-        requirements.tracker.refresh_all(
-            state, window_start, window_start + timedelta(days=1)
-        )
+        requirements.tracker.refresh_all(state)
         return state
 
     return _fold
