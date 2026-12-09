@@ -134,7 +134,7 @@ class FuturesCloseBuilder(ActionBuilder[ClosePositionAction]):
         Raises:
             ValueError: If the tag is empty or blank, or is one the engine
                 writes on its own orders: `sl`, `tp`, `sl-reached`,
-                `tp-reached`, `flatten`.
+                `tp-reached`, `flatten`, `external`.
         """
         validate_tag(tag)
         if tag in ENGINE_TAGS:

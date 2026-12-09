@@ -178,6 +178,7 @@ def test_exchanges_gate():
         "TriggerType",
         "VenueFill",
         "VenueParams",
+        "carries_this_bot",
         "client_order_id_carrying",
         "describe_order",
         "fetch_pages",

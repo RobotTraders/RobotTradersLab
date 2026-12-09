@@ -36,11 +36,13 @@ from robottraderslab.strategies import (
 from robottraderslab_core import Symbol
 from robottraderslab_core.engine import (
     BASE_DELAY_SECONDS,
+    EXTERNAL_TAG,
     FLATTEN_TAG,
     MAX_ATTEMPTS,
     StepCount,
     fetch_account_snapshots,
     name_process,
+    next_client_order_id_of_no_bot,
     position_steps,
     run_async,
     to_quantity,
@@ -80,8 +82,11 @@ def main(folder: Path, symbol: str | None, external: bool) -> int:
             quantity no profile of that bot owns, leaving every profile's own
             quantity and every open order where they are.
 
-    One instance of a config runs at a time, `rtlab live` included, since a
-    close placed under a cycle's orders would be read as theirs.
+    One instance of a config runs at a time, `rtlab live` included, so no
+    cycle of the bot places an order while its account is being cleared. A
+    close of all the account carries goes out under an id of no bot with the
+    engine's tag `flatten`, and a close of what the bot never opened under the
+    bot's own id with the engine's tag `external`.
 
     Returns:
         1 if the account still carries what the command set out to close;
@@ -118,8 +123,8 @@ def _flatten_named(
     symbol: str | None,
     external: bool,
 ) -> int:
-    name_process(bot_config.name, datetime.now(UTC))
     if external:
+        name_process(bot_config.name, datetime.now(UTC))
         return run_async(
             _flatten_external(
                 folder, bot_config, live_config, secrets_by_name, bot_config.name
@@ -223,6 +228,7 @@ async def _close_position(
         position.side.closing_side,
         position.quantity,
         reduce_only=True,
+        client_order_id=next_client_order_id_of_no_bot(FLATTEN_TAG),
     )
     closing = _Closing(
         name=f"the {position.side} position on `{symbol}`",
@@ -246,6 +252,7 @@ def _closing_order(
     quantity: float,
     *,
     reduce_only: bool,
+    client_order_id: str,
 ) -> Callable[[], Awaitable[PlacedOrder]]:
     return functools.partial(
         exchange.place_market_order,
@@ -253,7 +260,7 @@ def _closing_order(
         side,
         quantity,
         reduce_only=reduce_only,
-        client_order_id=next_client_order_id(FLATTEN_TAG),
+        client_order_id=client_order_id,
     )
 
 
@@ -531,6 +538,7 @@ async def _close_external_quantity(
         side,
         quantity,
         reduce_only=_only_reduces(attribution),
+        client_order_id=next_client_order_id(EXTERNAL_TAG),
     )
     if await _send_order(
         exchange,
