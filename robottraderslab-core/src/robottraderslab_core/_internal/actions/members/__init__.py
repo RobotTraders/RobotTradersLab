@@ -8,6 +8,7 @@ from .base_action import (
     carries_this_bot,
     name_process,
     next_client_order_id,
+    next_client_order_id_of_no_bot,
     process_bot_bytes,
 )
 from .protection_action import LevelProtectionAction, PositionProtectionAction
@@ -15,6 +16,7 @@ from .tags import (
     BRACKET_SUFFIXES,
     CUSTOM_TAG_BUDGET,
     ENGINE_TAGS,
+    EXTERNAL_TAG,
     FLATTEN_TAG,
     ProfileTag,
     client_order_id_carrying,
@@ -34,6 +36,7 @@ __all__ = [
     "BaseExchangeAction",
     "CUSTOM_TAG_BUDGET",
     "ENGINE_TAGS",
+    "EXTERNAL_TAG",
     "FLATTEN_TAG",
     "LevelProtectionAction",
     "OrderOutcome",
@@ -47,6 +50,7 @@ __all__ = [
     "carries_this_bot",
     "name_process",
     "next_client_order_id",
+    "next_client_order_id_of_no_bot",
     "process_bot_bytes",
     "profile_identity",
     "profile_tag",

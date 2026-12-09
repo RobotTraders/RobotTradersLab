@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import blake2b
 from itertools import count
+from secrets import choice
 from string import ascii_lowercase, digits
 
 from ...symbol import Symbol
@@ -12,6 +13,7 @@ type ActionID = int
 
 _BASE36: str = digits + ascii_lowercase
 _SEGMENT_WIDTH: int = 6
+_DRAW_WIDTH: int = 4
 _SEGMENT_SPAN: int = len(_BASE36) ** _SEGMENT_WIDTH
 _BOT_DIGEST_SIZE: int = 8
 _BOT_LEADING_BYTES: int = 2
@@ -87,7 +89,21 @@ def next_client_order_id(tag: str | None) -> str:
     """
     if tag is None:
         return f"{_order_id_prefix}{_next_action_id()}"
-    return f"{_order_id_prefix}{_next_action_id()}{SEPARATOR}{tag}"
+    return _tagged_order_id(_order_id_prefix, tag)
+
+
+def next_client_order_id_of_no_bot(tag: str) -> str:
+    """Return the id of an order the engine places for no bot, carrying the given tag.
+
+    Each call uses up a number that no other order id of this process reuses,
+    no process, this one included, reads the id as an order of its own bot, and
+    two processes started within the same second draw their ids apart.
+
+    Args:
+        tag: One of the engine's own tags in `ENGINE_TAGS`.
+    """
+    launch = _order_id_prefix[_SEGMENT_WIDTH : -len(SEPARATOR)]
+    return _tagged_order_id(f"{launch}{_process_draw}{SEPARATOR}", tag)
 
 
 def name_process(bot_name: str, launched_at: datetime) -> None:
@@ -154,6 +170,10 @@ def bot_leading_bytes(bot_name: str) -> bytes:
     return _bot_digest(bot_name)[:_BOT_LEADING_BYTES]
 
 
+def _tagged_order_id(prefix: str, tag: str) -> str:
+    return f"{prefix}{_next_action_id()}{SEPARATOR}{tag}"
+
+
 def _bot_digest(bot_name: str) -> bytes:
     return blake2b(bot_name.encode(), digest_size=_BOT_DIGEST_SIZE).digest()
 
@@ -172,5 +192,6 @@ def _base36(number: int) -> str:
 
 
 _order_id_prefix: str = _order_id_prefix_of("", datetime.now(UTC))
+_process_draw: str = "".join(choice(_BASE36) for _ in range(_DRAW_WIDTH))
 _process_bot_bytes: bytes = bot_leading_bytes("")
 _process_bot_segment: str = bot_segment("")

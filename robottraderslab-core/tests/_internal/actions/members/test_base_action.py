@@ -10,6 +10,7 @@ from robottraderslab_core._internal import (
     tag_of,
 )
 from robottraderslab_core._internal.actions.members import carries_this_bot
+from robottraderslab_core.engine import next_client_order_id_of_no_bot
 from robottraderslab_core.exchanges import next_client_order_id, process_bot_bytes
 
 
@@ -162,6 +163,45 @@ class TestNextClientOrderId:
         booked = MockAction(symbol="BTC/USDT")
 
         assert len({*drawn, booked.client_order_id}) == 4
+
+
+class TestNextClientOrderIdOfNoBot:
+    def test_the_id_is_not_the_bots_whose_process_drew_it(self):
+        name_process("impulse-kraken", LAUNCH)
+
+        assert not carries_this_bot(next_client_order_id_of_no_bot("flatten"))
+
+    def test_the_id_carries_the_tag_it_was_given(self):
+        name_process("impulse-kraken", LAUNCH)
+
+        assert tag_of(next_client_order_id_of_no_bot("flatten")) == "flatten"
+
+    def test_the_id_opens_on_the_launch_of_its_process(self):
+        name_process("impulse-kraken", LAUNCH)
+
+        bots = next_client_order_id("flatten")
+        no_bots = next_client_order_id_of_no_bot("flatten")
+
+        assert no_bots.startswith(bots.split("-")[0][6:])
+
+    def test_the_id_holds_more_than_its_launch_before_its_number(self):
+        name_process("impulse-kraken", LAUNCH)
+
+        bots = next_client_order_id("flatten")
+        no_bots = next_client_order_id_of_no_bot("flatten")
+
+        assert len(no_bots.split("-")[0]) > len(bots.split("-")[0][6:])
+
+    def test_the_id_never_shares_a_number_with_another_of_the_process(self):
+        name_process("impulse-kraken", LAUNCH)
+
+        numbers = {
+            next_client_order_id("flatten").split("-")[1],
+            next_client_order_id_of_no_bot("flatten").split("-")[1],
+            MockAction(symbol="BTC/USDT").client_order_id.split("-")[1],
+        }
+
+        assert len(numbers) == 3
 
 
 class TestTagOf:
