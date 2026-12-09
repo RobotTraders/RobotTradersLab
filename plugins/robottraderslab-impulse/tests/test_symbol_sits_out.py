@@ -175,9 +175,11 @@ class TestRefusedProfileOnASharedSymbol:
     ):
         assert [record.getMessage() for record in caplog.get_records("setup")] == [
             "_RecordingImpulse: profile 2 (BTC/USDT:USDT 1m): stop_los_pct: "
-            "unknown key; this profile sits out the run",
+            "unknown key; this profile sits out the run; "
+            "correct its section in `bot.toml`",
             "_RecordingImpulse: profile 1 (BTC/USDT:USDT 1m): left out of the run "
-            "with profile 2, which was refused on the same symbol",
+            "with profile 2, which was refused on the same symbol; "
+            "correct that profile's section in `bot.toml`",
         ]
 
     def test_the_stop_loss_resting_on_the_symbol_is_left_resting(self, exchange):
