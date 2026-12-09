@@ -26,18 +26,13 @@ def write_bot(tmp_path: Path) -> Callable[..., Path]:
         name: str | None = None,
         exchange: str | None = "bitget",
         account: str | None = None,
-        secret: str | None = None,
         symbols: tuple[str, ...] = (),
     ) -> Path:
         bot_folder = tmp_path / folder if name is None else tmp_path / folder / name
         config = bot_folder / "bot.toml"
         config.parent.mkdir(parents=True, exist_ok=True)
         lines: list[str] = []
-        declared = {
-            "exchange": exchange,
-            "account_name": account,
-            "secret_name": secret,
-        }
+        declared = {"exchange": exchange, "secret_name": account}
         trading_account = [
             f'{key} = "{value}"' for key, value in declared.items() if value is not None
         ]

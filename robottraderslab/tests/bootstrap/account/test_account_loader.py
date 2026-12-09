@@ -187,9 +187,11 @@ async def test_single_exchange_requires_an_exchange():
         await load_single_exchange({}, _SECRETS)
 
 
-async def test_single_exchange_receives_the_named_accounts_secrets(mock_load_exchange):
+async def test_single_exchange_receives_the_secrets_its_secret_name_names(
+    mock_load_exchange,
+):
     await load_single_exchange(
-        {"exchange": "bitget", "account_name": "my_account", "testnet": True},
+        {"exchange": "bitget", "secret_name": "my_account", "testnet": True},
         {"my_account": {"api_key": "from-secrets"}},
     )
 
@@ -200,7 +202,7 @@ async def test_single_exchange_receives_the_named_accounts_secrets(mock_load_exc
 
 async def test_a_secret_entry_may_supply_the_exchange(mock_load_exchange):
     await load_single_exchange(
-        {"account_name": "my_account"},
+        {"secret_name": "my_account"},
         {"my_account": {"exchange": "bitget", "api_key": "from-secrets"}},
     )
 
@@ -209,17 +211,22 @@ async def test_a_secret_entry_may_supply_the_exchange(mock_load_exchange):
     )
 
 
-async def test_an_explicit_secret_name_is_used_over_the_account_name(
-    mock_load_exchange,
+@pytest.mark.parametrize(
+    "account_config",
+    [{"exchange": "bitget"}, {"exchange": "bitget", "account_name": "my_account"}],
+)
+async def test_an_entry_named_as_the_account_is_not_its_secrets(
+    mock_load_exchange, account_config
 ):
     await load_single_exchange(
-        {"exchange": "bitget", "account_name": "hedge", "secret_name": "my_account"},
-        {"my_account": {"api_key": "from-secrets"}},
+        account_config,
+        {
+            "bitget": {"api_key": "from-secrets"},
+            "my_account": {"api_key": "from-secrets"},
+        },
     )
 
-    mock_load_exchange.assert_called_once_with(
-        {"exchange": "bitget", "api_key": "from-secrets"}
-    )
+    mock_load_exchange.assert_called_once_with({"exchange": "bitget"})
 
 
 async def test_an_unknown_secret_name_is_refused():

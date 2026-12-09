@@ -79,29 +79,10 @@ def test_bots_with_one_name_on_different_accounts_are_accepted(write_bot):
     refuse_shared_account(configs)
 
 
-def test_bots_with_one_name_on_different_exchanges_are_accepted(write_bot):
-    configs = [
-        write_bot("first", name="grid", exchange="bitget"),
-        write_bot("second", name="grid", exchange="kraken"),
-    ]
-
-    refuse_shared_account(configs)
-
-
-def test_an_account_naming_none_is_the_exchanges_own(write_bot):
-    configs = [
-        write_bot("first", name="grid"),
-        write_bot("second", name="grid", account="bitget"),
-    ]
-
-    with pytest.raises(BotCriticalError, match="their folder names share an identity"):
-        refuse_shared_account(configs)
-
-
 def test_bots_naming_no_account_are_accepted(write_bot):
     configs = [
-        write_bot("first", name="grid", exchange=None),
-        write_bot("second", name="grid", exchange=None),
+        write_bot("first", name="grid"),
+        write_bot("second", name="grid"),
     ]
 
     refuse_shared_account(configs)
@@ -111,12 +92,12 @@ def test_bots_naming_no_account_are_accepted(write_bot):
     ("first_exchange", "venue"),
     [(None, "`pilot`, and"), ("bitget", "`pilot` on bitget, and")],
 )
-def test_bots_naming_one_secret_are_refused_whatever_exchange_one_declares(
+def test_bots_naming_one_account_are_refused_whatever_exchange_one_declares(
     write_bot, first_exchange, venue
 ):
     configs = [
-        write_bot("first", name="grid", exchange=first_exchange, secret="pilot"),
-        write_bot("second", name="grid", exchange=None, secret="pilot"),
+        write_bot("first", name="grid", exchange=first_exchange, account="pilot"),
+        write_bot("second", name="grid", exchange=None, account="pilot"),
     ]
 
     with pytest.raises(BotCriticalError) as refusal:
@@ -124,34 +105,6 @@ def test_bots_naming_one_secret_are_refused_whatever_exchange_one_declares(
 
     assert f"account {venue}" in str(refusal.value)
     assert all(str(config) in str(refusal.value) for config in configs)
-
-
-def test_bots_naming_different_secrets_are_accepted(write_bot):
-    configs = [
-        write_bot("first", name="grid", exchange=None, secret="pilot"),
-        write_bot("second", name="grid", exchange=None, secret="spare"),
-    ]
-
-    refuse_shared_account(configs)
-
-
-def test_a_secret_wins_over_the_account_name(write_bot):
-    configs = [
-        write_bot("first", name="grid", account="main", secret="pilot"),
-        write_bot("second", name="grid", account="main", secret="spare"),
-    ]
-
-    refuse_shared_account(configs)
-
-
-def test_bots_naming_one_account_alone_are_refused(write_bot):
-    configs = [
-        write_bot(file, name="grid", exchange=None, account="kraken-pilot")
-        for file in ("first", "second")
-    ]
-
-    with pytest.raises(BotCriticalError, match="their folder names share an identity"):
-        refuse_shared_account(configs)
 
 
 def test_a_non_ascii_name_is_read_as_utf_8(write_bot):
@@ -191,8 +144,8 @@ def test_a_name_that_is_not_a_string_is_accepted(tmp_path):
 
 def test_the_refusal_names_no_venue_when_the_bots_declare_different_ones(write_bot):
     configs = [
-        write_bot("first", name="grid", exchange="bitget", secret="pilot"),
-        write_bot("second", name="grid", exchange="kraken", secret="pilot"),
+        write_bot("first", name="grid", exchange="bitget", account="pilot"),
+        write_bot("second", name="grid", exchange="kraken", account="pilot"),
     ]
 
     with pytest.raises(BotCriticalError) as refusal:

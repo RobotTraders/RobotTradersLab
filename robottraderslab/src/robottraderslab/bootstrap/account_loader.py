@@ -15,7 +15,6 @@ from robottraderslab_core.exchanges import TriggerType, VenueParams
 from .exchange_loader import load_exchange
 from .settings import (
     EXCHANGE_ENTRY_POINT_GROUP,
-    SECRET_REFERENCE_KEY,
     TRADING_ACCOUNT_SECTION,
     AccountConfig,
     SecretsByName,
@@ -35,8 +34,8 @@ async def load_accounts(
 
     Args:
         accounts_config: Each config names an exchange.
-        secrets_by_name: API credentials keyed by account name; a
-            `secret_name` a config names is defined here.
+        secrets_by_name: The secrets entries by name; the one a
+            config's `secret_name` names carries its API credentials.
 
     Returns:
         The accounts keyed by their names, in the order of the configs.
@@ -68,8 +67,8 @@ async def load_single_account(
 
     Args:
         account_config: Names an exchange.
-        secrets_by_name: API credentials keyed by account name; a
-            `secret_name` the config names is defined here.
+        secrets_by_name: The secrets entries by name; the one the
+            config's `secret_name` names carries its API credentials.
         order_overrides: The `[orders]` settings the account's orders take.
 
     Raises:
@@ -94,8 +93,8 @@ async def load_single_account_with_exchange(
 
     Args:
         account_config: Names an exchange.
-        secrets_by_name: API credentials keyed by account name; a
-            `secret_name` the config names is defined here.
+        secrets_by_name: The secrets entries by name; the one the
+            config's `secret_name` names carries its API credentials.
 
     Raises:
         BotCriticalError: If the config names a `secret_name` the secrets
@@ -113,8 +112,8 @@ async def load_single_exchange(
 
     Args:
         account_config: Names an exchange.
-        secrets_by_name: API credentials keyed by account name; a
-            `secret_name` the config names is defined here.
+        secrets_by_name: The secrets entries by name; the one the
+            config's `secret_name` names carries its API credentials.
 
     Raises:
         BotCriticalError: If the config names a `secret_name` the secrets
@@ -145,10 +144,10 @@ async def _load_account(
 def _named_config(
     account_config: AccountConfig, secrets_by_name: SecretsByName
 ) -> tuple[str, dict[str, Any]]:
-    """Name an account and merge its config with its secrets entry.
+    """Name an account and merge its config with the secrets entry it names.
 
-    `secret_name` lets an account claim a secrets entry filed under a name
-    other than its own.
+    An account draws its credentials from the entry its `secret_name` names,
+    and an account naming none is built from its config alone.
 
     Raises:
         ExchangeCriticalError: If the config names no exchange.
@@ -157,11 +156,8 @@ def _named_config(
     """
     config = dict(account_config)
     name = config.pop(_ACCOUNT_NAME_KEY, "") or config.get(_EXCHANGE_KEY, "")
-    if SECRET_REFERENCE_KEY in config:
-        label = name or TRADING_ACCOUNT_SECTION
-        merged = resolve_secret_references({label: config}, secrets_by_name)[label]
-    else:
-        merged = {**config, **secrets_by_name.get(name, {})}
+    label = name or TRADING_ACCOUNT_SECTION
+    merged = resolve_secret_references({label: config}, secrets_by_name)[label]
     if _EXCHANGE_KEY not in merged:
         raise ExchangeCriticalError(f"`{_EXCHANGE_KEY}` is a required config key")
     return name, merged
