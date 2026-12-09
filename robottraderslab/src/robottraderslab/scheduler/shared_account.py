@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 _LIVE_KEY = "live"
 _TRADING_ACCOUNT_KEY = "trading_account"
 _EXCHANGE_KEY = "exchange"
-_ACCOUNT_NAME_KEY = "account_name"
 _STRATEGY_KEY = "strategy"
 _PROFILES_KEY = "profiles"
 _SYMBOL_KEY = "symbol"
@@ -138,20 +137,16 @@ def _claims_in(
 
 
 def _account_of(declaration: dict[str, Any]) -> _Account | None:
-    """The account is named by the credentials entry the account loader draws,
-    which this choice must match, since a bot declaring `secret_name` alone
-    leaves its exchange to the secrets file.
+    """The account is named by the credentials entry its `secret_name` names,
+    the one the account loader draws, since a bot declaring `secret_name`
+    alone leaves its exchange to the secrets file.
     """
     live = declaration.get(_LIVE_KEY)
     trading_account = live.get(_TRADING_ACCOUNT_KEY) if isinstance(live, dict) else None
     if not isinstance(trading_account, dict):
         return None
     exchange = _declared_text(trading_account, _EXCHANGE_KEY)
-    entry = (
-        _declared_text(trading_account, SECRET_REFERENCE_KEY)
-        or _declared_text(trading_account, _ACCOUNT_NAME_KEY)
-        or exchange
-    )
+    entry = _declared_text(trading_account, SECRET_REFERENCE_KEY)
     if not entry:
         return None
     return exchange, entry

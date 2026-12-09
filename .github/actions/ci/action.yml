@@ -40,10 +40,10 @@ runs:
       working-directory: ${{ inputs.directory }}
       run: uv run mypy
 
-    - name: Run Tests (with coverage)
+    - name: Run Tests
       shell: bash
       working-directory: ${{ inputs.directory }}
-      run: uv run pytest --cov=robottraderslab --cov-report=xml:cov_framework.xml --cov-report=term
+      run: uv run pytest -n logical --dist load
 
     - name: Bandit Security Analysis
       shell: bash

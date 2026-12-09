@@ -49,6 +49,8 @@ from venue_scenario_helpers import (
 
 from robottraderslab.strategies import PositionSide
 
+pytestmark = pytest.mark.looptime
+
 MARKET = OrderKind.MARKET
 TRIGGER = OrderKind.TRIGGER
 SHORT = PositionSide.SHORT

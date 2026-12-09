@@ -254,7 +254,8 @@ async def _load_account(
     that outlasts the attempts stops the run before it trades.
 
     Args:
-        secrets_by_name: API credentials keyed by account name.
+        secrets_by_name: The secrets entries by name; the one the
+            config's `secret_name` names carries its API credentials.
         max_attempts: Total attempts before the run stops.
         base_delay: Base delay in seconds (doubled on each retry).
     """

@@ -36,6 +36,8 @@ from venue_scenario_helpers import (
     run_in_live_cycles,
 )
 
+pytestmark = pytest.mark.looptime
+
 B_ENTRY = "b entry"
 C_ENTRY = "c entry"
 D_ENTRY = "d entry"

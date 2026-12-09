@@ -29,6 +29,8 @@ from venue_scenario_helpers import (
 from robottraderslab.strategies import PositionSide
 from robottraderslab_core.exchanges import OrderSide
 
+pytestmark = pytest.mark.looptime
+
 LONG = PositionSide.LONG
 SHORT = PositionSide.SHORT
 TRIGGER = OrderKind.TRIGGER
