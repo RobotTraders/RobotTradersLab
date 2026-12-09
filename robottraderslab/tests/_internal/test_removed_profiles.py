@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
@@ -24,7 +25,12 @@ from robottraderslab.strategies import (
     StrategyRequirements,
 )
 from robottraderslab.strategies.futures import CancelOrderByIdAction
-from robottraderslab_core.engine import name_process
+from robottraderslab_core.engine import (
+    EXTERNAL_TAG,
+    FLATTEN_TAG,
+    name_process,
+    next_client_order_id_of_no_bot,
+)
 
 ACCOUNT_NAME = "test"
 DOGE = Symbol.create("DOGE/USDT:USDT")
@@ -123,6 +129,27 @@ def _fill(symbol: Symbol, quantity: float, client_order_id: str) -> Execution:
     )
 
 
+def _filled_after(fill: Execution, hours: int, side: OrderSide) -> Execution:
+    return replace(fill, side=side, timestamp=FILLED_AT + timedelta(hours=hours))
+
+
+def _closing_later(fill: Execution) -> Execution:
+    return _filled_after(fill, 1, OrderSide.SELL)
+
+
+def _external_close_id_of_another_bot() -> str:
+    name_process(ANOTHER_BOT, LAUNCH)
+    identifier = next_client_order_id(EXTERNAL_TAG)
+    name_process(THIS_BOT, LAUNCH)
+    return identifier
+
+
+def _flatten_close_of_no_bot(symbol: Symbol, quantity: float) -> Execution:
+    return _closing_later(
+        _fill(symbol, quantity, next_client_order_id_of_no_bot(FLATTEN_TAG))
+    )
+
+
 def _clean(
     account: _Account,
     *,
@@ -218,6 +245,194 @@ def test_another_bots_orders_on_the_symbol_are_left(
 
     assert _booked(bookkeeper) == [("cancel", str(DOGE), "mine")]
     assert "not placed by this bot" in caplog.text
+
+
+def test_a_flatten_close_placed_for_no_bot_leaves_its_symbol_unread(
+    account, other_bot_id, caplog
+):
+    name_process(THIS_BOT, LAUNCH)
+    flatten_close_id = next_client_order_id_of_no_bot(FLATTEN_TAG)
+
+    with caplog.at_level(logging.INFO):
+        bookkeeper = _clean(
+            account,
+            positions={DOGE: _position(DOGE, 40.0)},
+            orders=[_order("theirs", DOGE, other_bot_id)],
+            executions=[_fill(DOGE, 40.0, flatten_close_id)],
+        )
+
+    assert _booked(bookkeeper) == []
+    assert account.reads == []
+    assert caplog.records == []
+
+
+def test_fills_before_a_flatten_the_bot_did_not_place_explain_no_position(
+    account, own_id
+):
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 40.0)},
+        orders=[],
+        executions=[_fill(DOGE, 40.0, own_id), _flatten_close_of_no_bot(DOGE, 40.0)],
+    )
+
+    assert _booked(bookkeeper) == []
+
+
+def test_fills_after_a_flatten_the_bot_did_not_place_explain_a_position(
+    account, own_id
+):
+    reopening = replace(
+        _fill(DOGE, 10.0, own_id), timestamp=FILLED_AT + timedelta(hours=2)
+    )
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 10.0)},
+        orders=[],
+        executions=[
+            _fill(DOGE, 40.0, own_id),
+            _flatten_close_of_no_bot(DOGE, 40.0),
+            reopening,
+        ],
+    )
+
+    assert _booked(bookkeeper) == [("close", str(DOGE), "flatten")]
+
+
+def test_fills_before_another_bots_external_close_explain_no_position(account, own_id):
+    external_close = _closing_later(
+        _fill(DOGE, 40.0, _external_close_id_of_another_bot())
+    )
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 40.0)},
+        orders=[],
+        executions=[_fill(DOGE, 40.0, own_id), external_close],
+    )
+
+    assert _booked(bookkeeper) == []
+
+
+def test_the_bots_own_external_close_is_none_of_the_fills_its_position_adds_up_from(
+    account, own_id
+):
+    external_close = _closing_later(
+        _fill(DOGE, 60.0, next_client_order_id(EXTERNAL_TAG))
+    )
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 40.0)},
+        orders=[],
+        executions=[_fill(DOGE, 40.0, own_id), external_close],
+    )
+
+    assert _booked(bookkeeper) == [("close", str(DOGE), "flatten")]
+
+
+def test_a_position_reopened_after_a_hand_closed_the_bots_is_left(account, own_id):
+    hand_close = _closing_later(_fill(DOGE, 40.0, "by-hand-1"))
+    hand_reopening = _filled_after(_fill(DOGE, 40.0, "by-hand-2"), 2, OrderSide.BUY)
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 40.0)},
+        orders=[],
+        executions=[_fill(DOGE, 40.0, own_id), hand_close, hand_reopening],
+    )
+
+    assert _booked(bookkeeper) == []
+    assert account.reads == []
+
+
+def test_a_short_another_party_holds_past_the_bots_own_exit_is_left(account, own_id):
+    hand_short = _filled_after(_fill(DOGE, 3.0, "by-hand"), 0, OrderSide.SELL)
+    own_entry = _filled_after(_fill(DOGE, 5.0, own_id), 1, OrderSide.BUY)
+    own_exit = _filled_after(_fill(DOGE, 5.0, own_id), 2, OrderSide.SELL)
+    short = replace(_position(DOGE, 3.0), side=PositionSide.SHORT)
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: short},
+        orders=[],
+        executions=[hand_short, own_entry, own_exit],
+    )
+
+    assert _booked(bookkeeper) == []
+
+
+def test_another_partys_fill_booked_first_in_the_bots_millisecond_gives_it_nothing(
+    account, own_id
+):
+    own_entry = _fill(DOGE, 5.0, own_id)
+    their_entry = replace(
+        _filled_after(_fill(DOGE, 4.0, "theirs"), 1, OrderSide.SELL), execution_id="a"
+    )
+    own_exit = replace(
+        _filled_after(_fill(DOGE, 5.0, own_id), 1, OrderSide.SELL), execution_id="b"
+    )
+    short = replace(_position(DOGE, 4.0), side=PositionSide.SHORT)
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: short},
+        orders=[],
+        executions=[own_entry, own_exit, their_entry],
+    )
+
+    assert _booked(bookkeeper) == []
+
+
+def test_a_position_older_than_the_window_is_read_when_the_windows_fills_add_up_to_nothing(
+    account, own_id
+):
+    account.longer_read = [_fill(DOGE, 40.0, own_id)]
+    own_entry = _filled_after(_fill(DOGE, 10.0, own_id), 1, OrderSide.BUY)
+    own_exit = _filled_after(_fill(DOGE, 10.0, own_id), 2, OrderSide.SELL)
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 40.0)},
+        orders=[],
+        executions=[own_entry, own_exit],
+    )
+
+    assert _booked(bookkeeper) == [("close", str(DOGE), "flatten")]
+
+
+def test_what_a_partly_filled_flatten_leaves_is_left_without_a_line(
+    account, own_id, caplog
+):
+    with caplog.at_level(logging.INFO):
+        bookkeeper = _clean(
+            account,
+            positions={DOGE: _position(DOGE, 10.0)},
+            orders=[],
+            executions=[
+                _fill(DOGE, 40.0, own_id),
+                _flatten_close_of_no_bot(DOGE, 30.0),
+            ],
+        )
+
+    assert _booked(bookkeeper) == []
+    assert caplog.records == []
+
+
+def test_the_bots_own_cleanup_close_adds_to_what_its_fills_add_up_to(account, own_id):
+    own_partial_close = _closing_later(
+        _fill(DOGE, 30.0, next_client_order_id(FLATTEN_TAG))
+    )
+
+    bookkeeper = _clean(
+        account,
+        positions={DOGE: _position(DOGE, 10.0)},
+        orders=[],
+        executions=[_fill(DOGE, 40.0, own_id), own_partial_close],
+    )
+
+    assert _booked(bookkeeper) == [("close", str(DOGE), "flatten")]
 
 
 def test_a_symbol_the_bot_never_touched_is_left_without_a_read(account, other_bot_id):

@@ -3,20 +3,29 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from operator import attrgetter
 
 from robottraderslab_core import Symbol
 from robottraderslab_core.engine import (
+    EXTERNAL_TAG,
+    FLATTEN_TAG,
     AccountProtocol,
     AccountRequirement,
     StepCount,
     carries_this_bot,
     on_symbol,
+    passes_through_flat,
     position_steps,
     signed_position,
     signed_steps,
     to_quantity,
 )
-from robottraderslab_core.exchanges import Execution, OrderProtocol, PositionSnapshot
+from robottraderslab_core.exchanges import (
+    Execution,
+    OrderProtocol,
+    PositionSnapshot,
+    tag_of,
+)
 from robottraderslab_core.strategies import (
     AccountRequirements,
     AccountSnapshot,
@@ -27,6 +36,8 @@ from robottraderslab_core.strategies import (
 from .tracked_positions import ATTRIBUTION_REACH
 
 logger = logging.getLogger(__name__)
+
+_CLOSES_OF_THE_ENGINE = frozenset({FLATTEN_TAG, EXTERNAL_TAG})
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +59,8 @@ async def clean_removed_profiles(
 ) -> None:
     """A profile removed from a bot's configuration leaves its orders and its
     position on the venue with nothing managing them. The position is closed
-    reduce-only at market. A position the bot's own fills do not fully explain
-    belongs to someone else.
+    reduce-only at market. A position the bot's own fills do not add up to
+    exactly is left standing.
 
     Args:
         requirements: Account declarations collected in `setup`.
@@ -119,12 +130,13 @@ async def _clean_symbol(
     max_attempts: int,
     base_delay: float,
 ) -> None:
-    window_fills = _own_fills(snapshot._account_executions(), symbol)
-    if not (holdings.own_orders or window_fills):
-        return
     position = holdings.position
+    held = position_steps(position)
+    window_steps = _own_steps_since_flat(snapshot._account_executions(), symbol, held)
+    if not holdings.own_orders and window_steps is None:
+        return
     explained = position is not None and await _explains(
-        account, symbol, position, window_fills, max_attempts, base_delay
+        account, symbol, held, window_steps, max_attempts, base_delay
     )
     closing = position if explained else None
     _name_what_stays(symbol, holdings, closing)
@@ -136,33 +148,62 @@ async def _clean_symbol(
         _book(account, bookkeeper, symbol, closing, order_ids)
 
 
-def _own_fills(executions: Iterable[Execution], symbol: Symbol) -> list[Execution]:
-    return [
-        execution
-        for execution in on_symbol(executions, symbol)
-        if carries_this_bot(execution.client_order_id)
-    ]
+def _own_steps_since_flat(
+    executions: Iterable[Execution], symbol: Symbol, held: StepCount
+) -> StepCount | None:
+    """Return what the bot's fills add up to since its share of the symbol last ended, None when none of them follows that end.
+
+    The venue's position before each fill is what it holds now less the fills
+    since. A fill the bot did not place that reaches flat or crosses it ended
+    whatever the bot held, and a flatten or an external close the bot did not
+    place is read as ending it too, filled in full or not. The bot's own fills
+    add up whatever they cross, so a position another party holds past the
+    bot's own exit is never the bot's.
+
+    Args:
+        held: The signed position the venue holds now, in whole steps.
+    """
+    fills = sorted(on_symbol(executions, symbol), key=attrgetter("venue_order"))
+    venue_steps = held - _net_steps(fills)
+    own_steps: StepCount | None = None
+    for fill in fills:
+        before, venue_steps = venue_steps, venue_steps + signed_steps(fill)
+        own_steps = _own_steps_after(fill, own_steps, before, venue_steps)
+    return own_steps
+
+
+def _own_steps_after(
+    fill: Execution, own_steps: StepCount | None, before: StepCount, after: StepCount
+) -> StepCount | None:
+    """The bot's own external close took what no profile of it owned, so it
+    adds nothing to what the bot's fills add up to.
+    """
+    tag = tag_of(fill.client_order_id)
+    if not carries_this_bot(fill.client_order_id):
+        ends_share = passes_through_flat(before, after) or tag in _CLOSES_OF_THE_ENGINE
+        return None if ends_share else own_steps
+    counted = 0 if tag == EXTERNAL_TAG else signed_steps(fill)
+    return (own_steps or 0) + counted
 
 
 async def _explains(
     account: AccountProtocol,
     symbol: Symbol,
-    position: PositionSnapshot,
-    window_fills: list[Execution],
+    held: StepCount,
+    window_steps: StepCount | None,
     max_attempts: int,
     base_delay: float,
 ) -> bool:
     """The candle window reaches back the strategy's longest lookback, which a
     position can outlive.
     """
-    held = position_steps(position)
-    if _net_steps(window_fills) == held:
+    if window_steps == held:
         return True
     reach = datetime.now(UTC) - ATTRIBUTION_REACH
     fills = await account._executions_since(
         reach, [symbol], max_attempts=max_attempts, base_delay=base_delay
     )
-    return _net_steps(_own_fills(fills, symbol)) == held
+    return _own_steps_since_flat(fills, symbol, held) == held
 
 
 def _net_steps(executions: Iterable[Execution]) -> StepCount:

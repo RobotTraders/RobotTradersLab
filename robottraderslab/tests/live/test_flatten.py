@@ -43,7 +43,7 @@ from robottraderslab.ma_strategy.futures_ma_strategy import (
     ProfileConfig,
 )
 from robottraderslab.strategies import ProfileStrategy
-from robottraderslab_core.engine import MAX_ATTEMPTS, bot_segment
+from robottraderslab_core.engine import MAX_ATTEMPTS, bot_segment, carries_this_bot
 from robottraderslab_core.exchanges import PlacementReserve, tag_of
 from robottraderslab_core.ohlcv import OHLCVRow
 from robottraderslab_core.strategies import profile_tag
@@ -200,13 +200,13 @@ def test_a_short_position_closes_with_a_buy(exchange, config_file):
     )
 
 
-def test_the_close_carries_the_bots_id_under_the_flatten_tag(exchange, config_file):
+def test_the_close_carries_the_flatten_tag_under_an_id_of_no_bot(exchange, config_file):
     exchange.get_open_positions.return_value = {_BTC: long_position(_BTC, 1.0)}
 
     _run(config_file, symbol="BTC/USDT:USDT")
 
     close_id = exchange.place_market_order.await_args.kwargs["client_order_id"]
-    assert close_id.startswith(bot_segment("impulse-bot-example"))
+    assert not carries_this_bot(close_id)
     assert tag_of(close_id) == "flatten"
 
 
@@ -994,7 +994,7 @@ async def test_the_external_close_carries_the_bots_id_and_no_profile_owns_it(
 
     (close_id,) = simulator.placed_ids
     assert close_id.startswith(bot_segment("ma-bot-example"))
-    assert tag_of(close_id) == "flatten"
+    assert tag_of(close_id) == "external"
     assert first_exit_code == 0
     assert second_exit_code == 0
     assert simulator.simulation_engine.open_positions[_BTC].quantity == 0.02

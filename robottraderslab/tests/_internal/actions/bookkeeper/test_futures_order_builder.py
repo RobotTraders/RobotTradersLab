@@ -672,7 +672,7 @@ class TestTag:
             account.long_entry(BTC_USDT, 1.0).tag("")
 
     @pytest.mark.parametrize(
-        "engine_tag", ["sl", "tp", "sl-reached", "tp-reached", "flatten"]
+        "engine_tag", ["sl", "tp", "sl-reached", "tp-reached", "flatten", "external"]
     )
     def test_an_engine_tag_on_an_order(self, account, engine_tag):
         with pytest.raises(ValueError, match=f"`{engine_tag}`"):
