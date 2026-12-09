@@ -9,10 +9,13 @@ BRACKET_SUFFIXES: frozenset[str] = frozenset({"sl", "tp"})
 
 FLATTEN_TAG = "flatten"
 
+EXTERNAL_TAG = "external"
+
 ENGINE_TAGS: frozenset[str] = BRACKET_SUFFIXES | {
     "sl-reached",
     "tp-reached",
     FLATTEN_TAG,
+    EXTERNAL_TAG,
 }
 
 

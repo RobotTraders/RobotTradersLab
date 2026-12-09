@@ -56,6 +56,7 @@ _MODULE_BY_NAME = {
     "TriggerType": "robottraderslab_core._internal.order",
     "VenueFill": "robottraderslab_core._internal.order",
     "VenueParams": "robottraderslab_core._internal.order",
+    "carries_this_bot": "robottraderslab_core._internal.actions.members",
     "client_order_id_carrying": "robottraderslab_core._internal.actions.members",
     "describe_order": "robottraderslab_core._internal.order",
     "fetch_pages": "robottraderslab_core._internal.exchanges",
