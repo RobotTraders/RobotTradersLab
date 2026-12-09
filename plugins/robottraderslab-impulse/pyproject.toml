@@ -1,6 +1,6 @@
 [project]
 name = "robottraderslab-impulse"
-version = "0.3.0"
+version = "0.3.1"
 description = "Impulse trading strategy plugin for the RobotTradersLab engine"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
