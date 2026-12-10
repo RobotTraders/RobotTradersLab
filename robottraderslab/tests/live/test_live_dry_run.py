@@ -25,7 +25,11 @@ from live_bot_helpers import (
 from live_cycle_helpers import BTC, ETH, long_position
 from typer.testing import CliRunner, Result
 
-from robottraderslab._internal import hold_instance_lock, scheduler_file
+from robottraderslab._internal import (
+    hold_instance_lock,
+    mask_secrets,
+    scheduler_file,
+)
 from robottraderslab.bootstrap import EXCHANGE_ENTRY_POINT_GROUP
 from robottraderslab.cli import app
 from robottraderslab.exceptions import ExchangeRecoverableError
@@ -104,6 +108,15 @@ def test_a_valid_bot_passes_and_sends_nothing(
     assert sent(venue) == []
     assert built == []
     assert subscriber.received == []
+
+
+def test_a_failure_line_shows_no_masked_secret(dry_run, bot_folder):
+    save_bot(bot_folder, section(BTC, fail="booking"))
+    mask_secrets(["ValueError: boom"])
+
+    invoked = dry_run()
+
+    assert invoked.stderr.endswith("the booking slot raised ***\n")
 
 
 @pytest.mark.parametrize(

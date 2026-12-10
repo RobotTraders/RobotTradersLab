@@ -29,6 +29,27 @@ def test_a_loaded_secret_rendered_anywhere():
     assert "value-1" not in json.dumps(secrets, default=str)
 
 
+def test_the_texts_of_the_loaded_entries_are_masked_in_the_log(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    secrets_file = tmp_path / "creds.toml"
+    secrets_file.write_text(
+        '[[secrets]]\nname = "a-venue-99"\nexchange = "hyperliquid"\n'
+        'api_key = "fake-key-99"\nsub_account = 123456789\n'
+        'headers = { Authorization = "Bearer fake-99" }\n'
+        'backup_keys = ["fake-backup-99"]\n'
+    )
+
+    load_secrets(secrets_file)
+    logging.getLogger("a.library").warning(
+        "hyperliquid refused a-venue-99 123456789: "
+        "fake-key-99, Bearer fake-99, fake-backup-99"
+    )
+
+    assert caplog.messages == [
+        "hyperliquid refused a-venue-99 123456789: ***, ***, ***"
+    ]
+
+
 def test_load_secrets_with_duplicates():
     with pytest.raises(
         BotCriticalError, match="Duplicate secret name found: `secret-1`"

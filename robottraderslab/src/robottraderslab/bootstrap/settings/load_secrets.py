@@ -1,11 +1,13 @@
 import logging
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 from pydantic import SecretStr
 
+from robottraderslab._internal import mask_secrets
 from robottraderslab.exceptions import BotCriticalError
 
 type SecretsByName = dict[str, dict[str, Any]]
@@ -21,6 +23,15 @@ def load_secrets(secrets_file: str | Path | None) -> SecretsByName:
 
     A copy of the example `rtlab init live` laid out, with no entry in it yet,
     starts a bot with no credentials, the same as a file never written.
+
+    Every text an entry holds, at any depth, is masked in what the process
+    logs from then on, whichever library writes it, and in what `masked`
+    returns: a plugin holds its secret in the clear once it is built, so a
+    library it calls can still write one. An entry's `name` and `exchange`
+    are no secrets and stay readable, and so does a text under 8 characters.
+    Each log record of the process then carries its message as an object
+    that renders the masked text, with no arguments of its own, and the
+    traceback of its exception already rendered.
     """
     if secrets_file is None:
         return {}
@@ -44,6 +55,9 @@ def load_secrets(secrets_file: str | Path | None) -> SecretsByName:
 
     secrets_by_name = _named_secrets(raw_secrets["secrets"])
 
+    mask_secrets(
+        chain.from_iterable(_secret_texts(entry) for entry in secrets_by_name.values())
+    )
     logger.debug("Secrets declared: %s", sorted(secrets_by_name))
 
     return secrets_by_name
@@ -53,7 +67,8 @@ def reveal_secrets(config: dict[str, Any]) -> dict[str, Any]:
     """Read a masked secret back for the plugin being built.
 
     A secret stays masked everywhere else, so a log line, a report or a
-    traceback cannot render one, and this is the only place a value is read.
+    traceback cannot render one, and a value is read only here and for the
+    mask `load_secrets` sets on the log.
     """
     return {
         key: value.get_secret_value() if isinstance(value, SecretStr) else value
@@ -104,6 +119,23 @@ def _named_secrets(secret_entries: Iterable[dict[str, Any]]) -> SecretsByName:
                 "Please ensure all secrets have a unique `name` field."
             )
     return secrets_by_name
+
+
+def _secret_texts(entry: dict[str, Any]) -> Iterator[str]:
+    return chain.from_iterable(
+        _texts(value) for key, value in entry.items() if key != _EXCHANGE_KEY
+    )
+
+
+def _texts(value: Any) -> Iterator[str]:
+    if isinstance(value, SecretStr):
+        yield value.get_secret_value()
+    elif isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        yield from chain.from_iterable(map(_texts, value.values()))
+    elif isinstance(value, list):
+        yield from chain.from_iterable(map(_texts, value))
 
 
 def _merge_referenced_secret(

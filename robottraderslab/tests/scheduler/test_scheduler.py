@@ -265,13 +265,15 @@ def test_a_clean_exit_is_not_logged_as_an_error(
     assert caplog.text == ""
 
 
-def test_empty_registry_launches_nothing(create_registry, mock_subprocess, caplog):
+def test_empty_registry_launches_nothing(
+    create_registry, mock_subprocess, caplog, logged_once
+):
     registry_file = create_registry("")
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         failed_bots = run_scheduler(registry_file)
 
-    assert "No bots registered" in caplog.text
+    assert logged_once("No bots registered").levelname == "INFO"
     mock_subprocess.assert_not_awaited()
     assert failed_bots == 0
 
@@ -957,7 +959,7 @@ def test_a_folder_with_no_bot_file_and_an_unusable_working_copy_is_skipped_namin
         run_scheduler(registry_file)
 
     mock_subprocess.assert_not_awaited()
-    skip, nothing_registered = caplog.records
+    (skip,) = caplog.records
     assert skip.levelname == "ERROR"
     assert skip.getMessage() == (
         f"There is no `bot.toml` in `{copy_only_bot.parent}`, and its working "
@@ -965,7 +967,6 @@ def test_a_folder_with_no_bot_file_and_an_unusable_working_copy_is_skipped_namin
         "(unreadable or not valid TOML), skipping it; restore `bot.toml` or "
         "correct the entry's `config` in the registry"
     )
-    assert nothing_registered.getMessage().startswith("No bots registered in")
 
 
 def test_a_bot_file_that_comes_back_lifts_the_pause_of_a_copy_only_bot(

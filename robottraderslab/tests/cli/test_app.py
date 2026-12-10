@@ -14,6 +14,7 @@ from robottraderslab._internal import (
     EX_DATAERR,
     EX_TEMPFAIL,
     hold_instance_lock,
+    mask_secrets,
 )
 from robottraderslab.cli import app, main
 from robottraderslab.exceptions import (
@@ -728,6 +729,34 @@ def test_the_terminal_gets_one_sentence_naming_the_cause(
     assert reported.strip() == (
         "Error: cannot load the configured notifiers: no plugin named 'discrod'"
     )
+
+
+def test_the_terminal_sentence_shows_no_masked_secret(
+    monkeypatch, capsys, fail_command
+):
+    mask_secrets(["fake-key-99"])
+    fail_command("live", BotCriticalError("the venue refused fake-key-99"))
+    monkeypatch.setattr(sys, "argv", ["rtlab", "live", "my-bot"])
+
+    with pytest.raises(SystemExit):
+        main()
+
+    assert capsys.readouterr().err.strip() == "Error: the venue refused ***"
+
+
+def test_the_terminal_traceback_shows_no_masked_secret(
+    monkeypatch, capsys, fail_command
+):
+    mask_secrets(["fake-key-99"])
+    fail_command("live", RuntimeError("the venue refused fake-key-99"))
+    monkeypatch.setattr(sys, "argv", ["rtlab", "--debug", "live", "my-bot"])
+
+    with pytest.raises(SystemExit):
+        main()
+
+    reported = capsys.readouterr().err
+    assert "fake-key-99" not in reported
+    assert "RuntimeError: the venue refused ***" in reported
 
 
 def test_the_terminal_gets_the_traceback_when_asked(monkeypatch, capsys, fail_command):

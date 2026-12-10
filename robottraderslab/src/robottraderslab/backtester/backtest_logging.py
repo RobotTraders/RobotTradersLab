@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from robottraderslab._internal import (
+    QUIETED_LIBRARY_LOGGERS,
     LogLevel,
     get_formatter_config,
     handlers_on_root,
@@ -15,7 +16,7 @@ from robottraderslab._internal import (
 from robottraderslab_core.engine import EXECUTOR_LOGGER_NAME
 
 RUN_LOG_FILENAME = "backtest.log"
-_QUIETED_LOGGERS = ("ccxt", EXECUTOR_LOGGER_NAME)
+_QUIETED_LOGGERS = (*QUIETED_LIBRARY_LOGGERS, EXECUTOR_LOGGER_NAME)
 
 
 def setup_backtest_logging(

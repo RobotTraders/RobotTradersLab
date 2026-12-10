@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from robottraderslab._internal import DryRunFailure, handlers_on_root
+from robottraderslab._internal import DryRunFailure, handlers_on_root, masked
 from robottraderslab.bootstrap import (
     BotConfig,
     bot_name,
@@ -46,7 +46,7 @@ def main(folder: Path, draft_file: Path | None) -> int:
     with handlers_on_root([logging.NullHandler()]):
         failures = _failures(folder, draft)
     for failure in failures:
-        print(_line(failure, folder_name, config, draft), file=sys.stderr)
+        print(masked(_line(failure, folder_name, config, draft)), file=sys.stderr)
     if not failures:
         print(f"`{draft or config}` passes the dry run")
     return 1 if failures else 0
