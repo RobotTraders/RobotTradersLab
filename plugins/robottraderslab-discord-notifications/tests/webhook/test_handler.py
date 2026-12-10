@@ -48,6 +48,21 @@ def test_exception_info_in_embed(handler, venue):
     assert "ValueError: Test exception" in exception_field["value"]
 
 
+def test_a_traceback_already_rendered_on_the_record_is_the_one_sent(handler, venue):
+    logger = _logging_to(handler, "test_rendered_traceback", logging.ERROR)
+    logger.addFilter(_render_the_traceback_once)
+
+    try:
+        raise ValueError("Test exception")
+    except ValueError:
+        logger.error("Error occurred", exc_info=True)
+    handler.flush()
+
+    embed = venue.arrivals[0].body["embeds"][0]
+    exception_field = next(f for f in embed["fields"] if f["name"] == "Exception")
+    assert exception_field["value"] == "```\nrendered once\n```"
+
+
 def test_traceback_cached_by_another_handler_stays_out_of_description(handler, venue):
     file_like_handler = logging.StreamHandler(io.StringIO())
     file_like_handler.setFormatter(logging.Formatter("%(message)s"))
@@ -327,3 +342,8 @@ class TestFeedbackLoopGuard:
         handler.flush()
 
         assert len(venue.arrivals) == 2
+
+
+def _render_the_traceback_once(record: logging.LogRecord) -> bool:
+    record.exc_text = "rendered once"
+    return True

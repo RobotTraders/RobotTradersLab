@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import logging.handlers
 import sys
@@ -214,7 +215,9 @@ class DiscordHandler(logging.Handler):
         ]
 
         if record.exc_info:
-            exc_text = "".join(traceback.format_exception(*record.exc_info))
+            exc_text = record.exc_text or "".join(
+                traceback.format_exception(*record.exc_info)
+            )
             if exc_text:
                 fields.append(
                     {
@@ -238,18 +241,15 @@ class DiscordHandler(logging.Handler):
 
         A formatter that ran on another handler first caches the rendered
         traceback on ``record.exc_text``, and ``Formatter.format`` appends
-        that cache even when ``exc_info`` is unset, so both are cleared and
-        restored around the call.
+        that cache even when ``exc_info`` is unset, so the message is
+        formatted on a copy holding neither. The record itself, which the
+        other handlers of the process format on their own threads, is left
+        as it is.
         """
-        exc_info_backup = record.exc_info
-        exc_text_backup = record.exc_text
-        record.exc_info = None
-        record.exc_text = None
-        try:
-            return self.format(record)
-        finally:
-            record.exc_info = exc_info_backup
-            record.exc_text = exc_text_backup
+        without_traceback = copy.copy(record)
+        without_traceback.exc_info = None
+        without_traceback.exc_text = None
+        return self.format(without_traceback)
 
 
 def _say_to_the_terminal(message: str) -> None:
