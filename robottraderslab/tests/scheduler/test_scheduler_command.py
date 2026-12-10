@@ -298,6 +298,28 @@ def test_a_log_handler_that_cannot_be_built_leaves_the_notifier_out(
     assert named_in_the_reason in scheduler_log
 
 
+def test_a_secret_a_library_writes_stays_out_of_the_log(
+    setup_logging, create_registry, closed_root_handlers, tmp_path
+):
+    setup_logging.side_effect = setup_live_logging
+    secrets_file = tmp_path / "secrets.toml"
+    secrets_file.write_text(
+        '[[secrets]]\nname = "scheduler_discord"\n'
+        'webhook_url = "https://discord.test/fake-token-99"\n'
+    )
+    registry_file = create_registry(
+        f'secrets_file = "{secrets_file.as_posix()}"\n[[bot]]\nconfig = "pilot"\n'
+    )
+
+    main(registry_file)
+    logging.getLogger("a.library").warning(
+        "HTTP Request: POST %s", "https://discord.test/fake-token-99"
+    )
+
+    scheduler_log = (registry_file.parent / "logs" / "scheduler.log").read_text()
+    assert scheduler_log.endswith("HTTP Request: POST ***\n")
+
+
 def test_a_bare_webhook_url_in_the_registry(run_scheduler, create_registry):
     registry_file = create_registry(
         "[notifier.discord.log]\n"

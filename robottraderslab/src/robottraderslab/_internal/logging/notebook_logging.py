@@ -7,6 +7,7 @@ from robottraderslab_core.engine import EXECUTOR_LOGGER_NAME
 
 from .formatters import get_formatter_config
 from .handler_levels import lowest_handler_level
+from .library_loggers import QUIETED_LIBRARY_LOGGERS
 from .log_level import LogLevel
 
 
@@ -98,12 +99,8 @@ def setup_notebook_logging(
             "handlers": root_handlers,
         },
         "loggers": {
-            "ccxt": {
-                "level": "WARNING",
-            },
-            EXECUTOR_LOGGER_NAME: {
-                "level": "WARNING",
-            },
+            name: {"level": "WARNING"}
+            for name in (*QUIETED_LIBRARY_LOGGERS, EXECUTOR_LOGGER_NAME)
         },
     }
     logging.config.dictConfig(config)

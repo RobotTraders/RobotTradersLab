@@ -108,6 +108,20 @@ def _restore_process_identity() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_secret_masked_in_the_log(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Start each test with no secret masked in the log.
+
+    The log record factory the test found is set again once it ends.
+    """
+    masked_records = "robottraderslab._internal.logging.masked_records"
+    monkeypatch.setattr(f"{masked_records}._SECRETS", set())
+    monkeypatch.setattr(f"{masked_records}._PATTERNS", [])
+    factory = logging.getLogRecordFactory()
+    yield
+    logging.setLogRecordFactory(factory)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_reports_kept_in_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start each test with no report a folderless bot kept in the process."""
     monkeypatch.setattr("robottraderslab.live.reported_outside._KEPT_IN_PROCESS", {})

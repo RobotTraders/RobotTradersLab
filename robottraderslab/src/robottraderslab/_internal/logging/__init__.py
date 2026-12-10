@@ -1,6 +1,8 @@
 from .formatters import get_formatter_config
 from .handler_levels import lowest_handler_level
+from .library_loggers import QUIETED_LIBRARY_LOGGERS
 from .log_level import LogLevel
+from .masked_records import mask_secrets, masked
 from .notebook_logging import (
     auto_configure_notebook_logging,
     is_notebook,
@@ -9,12 +11,15 @@ from .notebook_logging import (
 from .root_handlers import handlers_on_root
 
 __all__ = [
+    "QUIETED_LIBRARY_LOGGERS",
     "LogLevel",
     "auto_configure_notebook_logging",
     "get_formatter_config",
     "handlers_on_root",
     "is_notebook",
     "lowest_handler_level",
+    "mask_secrets",
+    "masked",
     "setup_notebook_logging",
 ]
 

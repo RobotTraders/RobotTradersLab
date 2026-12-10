@@ -3,6 +3,7 @@ import logging.config
 from pathlib import Path
 
 from robottraderslab._internal import (
+    QUIETED_LIBRARY_LOGGERS,
     LogLevel,
     get_formatter_config,
     lowest_handler_level,
@@ -83,11 +84,7 @@ def setup_live_logging(
             "level": lowest_handler_level(handlers_config),
             "handlers": root_handlers,
         },
-        "loggers": {
-            "ccxt": {
-                "level": "WARNING",
-            },
-        },
+        "loggers": {name: {"level": "WARNING"} for name in QUIETED_LIBRARY_LOGGERS},
     }
     logging.config.dictConfig(config)
 

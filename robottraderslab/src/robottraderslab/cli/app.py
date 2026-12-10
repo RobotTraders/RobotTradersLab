@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 import typer
 
-from robottraderslab._internal import EX_CONFIG, EX_DATAERR, EX_TEMPFAIL
+from robottraderslab._internal import EX_CONFIG, EX_DATAERR, EX_TEMPFAIL, masked
 from robottraderslab.exceptions import (
     BotCriticalError,
     ExchangeCriticalError,
@@ -650,6 +650,8 @@ def _report(
 
 
 def _show_failure(failure: BaseException) -> None:
-    typer.echo(f"Error: {failure}", err=True)
+    typer.echo(masked(f"Error: {failure}"), err=True)
     if _show_traceback:
-        traceback.print_exception(failure)
+        typer.echo(
+            masked("".join(traceback.format_exception(failure))), err=True, nl=False
+        )

@@ -168,7 +168,10 @@ def test_does_not_disable_existing_loggers(tmp_path, capsys):
     assert "Test message" in captured.out
 
 
-def test_sets_ccxt_logger_to_warning(tmp_path, capsys):
+@pytest.mark.parametrize("library_logger", ["ccxt", "httpx"])
+def test_a_library_logger_is_held_to_warning(library_logger, tmp_path, capsys):
+    library = logging.getLogger(library_logger)
+    library.setLevel(logging.NOTSET)
     setup_backtest_logging(
         logfile=tmp_path / "test.log",
         console_level="DEBUG",
@@ -176,9 +179,8 @@ def test_sets_ccxt_logger_to_warning(tmp_path, capsys):
         enable_console=True,
     )
 
-    ccxt_logger = logging.getLogger("ccxt")
-    ccxt_logger.debug("Should not appear")
-    ccxt_logger.warning("Should appear")
+    library.info("Should not appear")
+    library.warning("Should appear")
 
     captured = capsys.readouterr()
     assert "Should not appear" not in captured.out
@@ -301,8 +303,10 @@ def test_a_recorded_log_leaves_out_what_falls_below_its_level():
 
 
 @pytest.mark.usefixtures("restore_logging")
-@pytest.mark.parametrize("quieted_logger", ["ccxt", EXECUTOR_LOGGER_NAME])
+@pytest.mark.parametrize("quieted_logger", ["ccxt", "httpx", EXECUTOR_LOGGER_NAME])
 def test_a_recorded_log_leaves_out_the_quieted_loggers(quieted_logger):
+    logging.getLogger(quieted_logger).setLevel(logging.NOTSET)
+
     with recorded_log("DEBUG") as log:
         logging.getLogger(quieted_logger).info("chatter-99")
 

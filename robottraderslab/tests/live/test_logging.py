@@ -285,7 +285,10 @@ def test_does_not_disable_existing_loggers(tmp_path: Path, capsys):
     assert "Test message" in captured.out
 
 
-def test_sets_ccxt_logger_to_warning(tmp_path: Path, capsys):
+@pytest.mark.parametrize("library_logger", ["ccxt", "httpx"])
+def test_a_library_logger_is_held_to_warning(library_logger, tmp_path, capsys):
+    library = logging.getLogger(library_logger)
+    library.setLevel(logging.NOTSET)
     setup_live_logging(
         logfile=tmp_path / "test.log",
         log_name="a-bot",
@@ -296,9 +299,8 @@ def test_sets_ccxt_logger_to_warning(tmp_path: Path, capsys):
         retention_days=60,
     )
 
-    ccxt_logger = logging.getLogger("ccxt")
-    ccxt_logger.debug("Should not appear")
-    ccxt_logger.warning("Should appear")
+    library.info("Should not appear")
+    library.warning("Should appear")
 
     captured = capsys.readouterr()
     assert "Should not appear" not in captured.out

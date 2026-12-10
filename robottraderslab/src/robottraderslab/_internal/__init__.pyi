@@ -22,11 +22,14 @@ from .exit_codes import EX_CONFIG, EX_DATAERR, EX_TEMPFAIL
 from .formatting import FRACTION_TO_PERCENT, format_money, format_percent, format_ratio
 from .instance_lock import drop_dead_locks, hold_instance_lock, hold_scheduler_lock
 from .logging import (
+    QUIETED_LIBRARY_LOGGERS,
     LogLevel,
     auto_configure_notebook_logging,
     get_formatter_config,
     handlers_on_root,
     lowest_handler_level,
+    mask_secrets,
+    masked,
     setup_notebook_logging,
 )
 from .margin_targets import assume_margin_targets, hold_margin_targets
@@ -136,10 +139,13 @@ __all__ = [
     "log_dropped_pair",
     "log_strategy_slots",
     "profile_of",
+    "QUIETED_LIBRARY_LOGGERS",
     "sitting_out_symbols",
     "LogLevel",
     "lowest_handler_level",
     "mark_root",
+    "mask_secrets",
+    "masked",
     "clean_removed_profiles",
     "NO_ORDER_OVERRIDES",
     "NO_ORDER_SETTINGS",

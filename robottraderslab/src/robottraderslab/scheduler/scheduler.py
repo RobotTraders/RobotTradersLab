@@ -124,7 +124,7 @@ def run_scheduler(registry_file: str | Path) -> int:
             _running_from_copy(bots),
         )
         if not bots:
-            logger.warning("No bots registered in %s", registry_file)
+            logger.info("No bots registered in %s", registry_file)
             return 0
         return _launch_due_bots(registry, bots, memory)
 
