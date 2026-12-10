@@ -57,6 +57,14 @@ def _reset_logging() -> Generator[None, None, None]:
         logger.propagate = True
 
 
+@pytest.fixture(autouse=True)
+def _restore_log_record_factory() -> Iterator[None]:
+    """An engine command a test runs masks its secrets in the log records."""
+    factory = logging.getLogRecordFactory()
+    yield
+    logging.setLogRecordFactory(factory)
+
+
 @pytest.fixture
 def clock() -> Clock:
     return Clock()
